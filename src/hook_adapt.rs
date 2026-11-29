@@ -217,7 +217,8 @@ fn adapt(options: &Options) -> Res<(Option<Value>, i32)> {
     }
     let parsed = serde_json::from_slice::<Value>(&result.stdout);
     if options.event == "PreToolUse" {
-        let mut output = parsed?;
+        // A Claude guard that allows exits 0 and prints nothing.
+        let mut output = if stdout.trim().is_empty() { json!({}) } else { parsed? };
         if !output.is_object() {
             return Err(Error::new(1, "guard output must be a JSON object"));
         }

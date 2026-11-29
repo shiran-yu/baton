@@ -19,7 +19,7 @@ Raw material: `baton-research/agy-help/` (help dumps, changelog), `baton-researc
 | `--print-timeout <dur>` | Go duration (`90s`, `15m`). The help says `default 0s` = unlimited (the docs still say 5m, which is stale [C]). When it expires, the CLI returns the partial output, **exits 0** and prints a warning on stderr [C]. |
 | `--model <slug>` | Unknown slug in `-p`: exit 1 and a list of models [D/C]. A base name without effort is accepted (`gemini-3.8-flash`) [M]. |
 | `--effort low\|medium\|high\|xhigh\|max` | Per invocation; not persisted. The levels available depend on the model (this account: low/medium/high for Gemini 3.8 Flash) [M]. The Claude and GPT-OSS models take none: `--effort high` with `claude-opus-4-6-thinking` exits 1 with `--effort is not supported for model` [M, 2026-10-29]. |
-| `--agent <name>` | Custom agent. Unknown name in `-p`: exit 1 with `error: unknown agent "x" (available: …)` [M]. |
+| `--agent <name>` | Custom agent. Unknown name in `-p`: exit 1 with `error: unknown agent "x" (available: …)` [M]. Billed at 4x the default agent since 1.5.17 (#1890); baton no longer uses it. |
 | `--mode accept-edits\|auto\|plan` | **An unknown value only warns and runs in default mode** [M]. `auto` = "not available for this account" warning, then default mode [M]. |
 | `--sandbox` | OS sandbox for terminal commands (Seatbelt on macOS). No network; only the workspace and temp are writable [D]. |
 | `--dangerously-skip-permissions` | `permission_mode: always-proceed`. Since 1.3.2 it no longer auto-approves plans [C]. |
@@ -71,7 +71,7 @@ Useful payloads [M]:
 ### 2.1 Invariants for every run
 ```sh
 cd "$WORKTREE" && agy -p "$PROMPT" \
-  --agent "$AGENT" --model gemini-4-argon --effort high \
+  --settings "$DENY_JSON" --model gemini-4-argon --effort high \
   --output-format stream-json --print-timeout 15m </dev/null 2>"$RUN/stderr" >"$RUN/events.ndjson"
 ```
 - **Model and effort (user's policy, 2026-11-18, Pro plan; code: `src/agy.rs`):**

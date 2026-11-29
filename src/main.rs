@@ -113,6 +113,9 @@ fn dispatch(cli: Cli) -> Res<i32> {
     if let Cli::HookAdapt(options) = &cli {
         return hook_adapt::run(options);
     }
+    if let Cli::AgyGate = cli {
+        return agy::gate();
+    }
     // Hooks are best effort, including when HOME or the state directory is unavailable.
     if let Cli::Statusline(mode) = &cli {
         if let Ok(home) = paths::home() {
@@ -131,7 +134,7 @@ fn dispatch(cli: Cli) -> Res<i32> {
     let home = paths::home()?;
     match cli {
         Cli::Sync(options) => sync::run(&home, &options),
-        Cli::HookAdapt(_) => unreachable!(),
+        Cli::HookAdapt(_) | Cli::AgyGate => unreachable!(),
         Cli::Setup(options) => setup::run(&home, options),
         Cli::Run(run) => start(&home, run),
         Cli::Route(options) => {

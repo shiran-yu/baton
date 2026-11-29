@@ -62,7 +62,9 @@ impl Fixture {
     }
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_baton"));
+        // agy runs write baton's hook into ~/.gemini/config/hooks.json; keep tests off the real one.
         cmd.current_dir(&self.repo)
+            .env("HOME", self.dir.join("user-home"))
             .env("BATON_HOME", &self.home)
             .env("BATON_CODEX", &self.codex)
             .env("BATON_AGY", &self.agy)
@@ -399,16 +401,20 @@ fn edit_outside_git_errors_and_agy_reads_outside_git() {
         .unwrap();
     code(&agy, 0);
     assert_eq!(json(&agy)["status"], "done");
-    // Nothing is written into the folder; the read-only agent lives in agy's global agents dir.
+    // Nothing is written into the folder, and no custom agent (agy bills those at 4x).
     assert!(!f.dir.join(".agents").exists());
-    let agent =
-        fs::read_to_string(user.join(".gemini/config/agents/baton-read-worker.md")).unwrap();
-    assert!(agent.starts_with("---\nname: baton-read-worker\n"));
-    for tool in ["write_to_file", "replace_file_content", "run_command"] {
-        assert!(!agent.contains(tool));
-    }
+    assert!(!user.join(".gemini/config/agents/baton-read-worker.md").exists());
+    let hooks: Value = serde_json::from_str(
+        &fs::read_to_string(user.join(".gemini/config/hooks.json")).unwrap(),
+    )
+    .unwrap();
+    let gate = hooks["baton-gate"]["PreToolUse"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(gate.starts_with("[ -z \"$BATON_AGY_TOOLS\" ]") && gate.ends_with("' agy-gate"));
     let args = fs::read_to_string(f.task("outside").join("agy-argv.txt")).unwrap();
-    assert!(args.contains("--agent\nbaton-read-worker\n"));
+    assert!(!args.contains("--agent"));
+    assert!(args.contains("--settings\n"));
     // Outside git the Files globs are expanded by a walk that skips target/.
     let root = fs::canonicalize(&f.dir).unwrap();
     let turns = fs::read_to_string(f.task("outside").join("agy-turns.jsonl")).unwrap();
@@ -589,13 +595,10 @@ fn agy_verified_worker_agent_and_exact_exclusion() {
     assert_eq!(f.read("agy", "status.json")["commands"], 1);
     assert_eq!(f.read("agy", "status.json")["last"], "write_to_file");
     let wt = fs::canonicalize(f.dir.join("agy-wt")).unwrap().join("agy");
-    let agent = fs::read_to_string(wt.join(".agents/agents/baton-worker.md")).unwrap();
-    assert_eq!(agent, "---\nname: baton-worker\ndescription: Bounded baton worker\nexcludeDefaultComponents: false\ninheritCustomizations: true\nsubagent: false\ntools:\n  - view_file\n  - list_dir\n  - find_by_name\n  - grep_search\n  - write_to_file\n  - replace_file_content\n  - multi_replace_file_content\n  - finish\n---\nStay inside the files listed in the brief. Never run commands; baton runs the acceptance commands. Call finish with the result object.\n");
-    let exclude = fs::read_to_string(f.repo.join(".git/info/exclude")).unwrap();
-    assert!(exclude
-        .lines()
-        .any(|s| s == "/.agents/agents/baton-worker.md"));
-    assert!(!exclude.lines().any(|s| s == ".agents/" || s == "/.agents/"));
+    // No custom agent file in the worktree: workers run agy's default agent.
+    assert!(!wt.join(".agents/agents").exists());
+    let exclude = fs::read_to_string(f.repo.join(".git/info/exclude")).unwrap_or_default();
+    assert!(!exclude.contains("baton-worker"));
     fs::write(wt.join(".agents/plugins/tracked.md"), "changed").unwrap();
     let changed = Command::new("git")
         .args(["status", "--porcelain"])
@@ -613,8 +616,8 @@ fn agy_verified_worker_agent_and_exact_exclusion() {
             "stream-json",
             "--output-format",
             "stream-json",
-            "--agent",
-            "baton-worker",
+            "--settings",
+            r#"{"permissions":{"deny":["command(*)","mcp(*)","read_url(*)","execute_url(*)","download_url(*)"]}}"#,
             "--model",
             // "claude-opus-4-6-thinking",
             // "gemini-3.8-flash",
@@ -648,12 +651,11 @@ fn agy_verified_worker_agent_and_exact_exclusion() {
     //         fs::read_to_string(task.join("brief.md")).unwrap()
     //     )
     // );
-    let plugins = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-        .join(".gemini/config/plugins");
+    let plugins = f.dir.join("user-home/.gemini/config/plugins");
     assert_eq!(
         turn["message"]["content"],
         format!(
-            "Workspace root: {root}\nEvery path in this brief is relative to {root}. Never list, search or read anything outside it, except a skill's SKILL.md and the files it links to under {}.\n\n{}",
+            "Workspace root: {root}\nEvery path in this brief is relative to {root}. Never list, search or read anything outside it, except a skill's SKILL.md and the files it links to under {}.\nStay inside the files listed in the brief. Never run commands; baton runs the acceptance commands. Call finish with the result object.\n\n{}",
             plugins.display(),
             fs::read_to_string(task.join("brief.md")).unwrap()
         )
@@ -985,7 +987,7 @@ fn worker_environment_allowlist_and_agy_read_tools() {
     assert!(turn["message"]["content"]
         .as_str()
         .unwrap()
-        .starts_with(&format!("Workspace root: {repo}\nEvery path in this brief is relative to {repo}. Never list, search or read anything outside it, except a skill's SKILL.md and the files it links to under {}.\nFiles in scope:\n- {repo}/src/lib.rs\n\n## Goal\n", plugins.display())));
+        .starts_with(&format!("Workspace root: {repo}\nEvery path in this brief is relative to {repo}. Never list, search or read anything outside it, except a skill's SKILL.md and the files it links to under {}.\nRead only: never create or edit files and never run commands. Call finish with the result object.\nFiles in scope:\n- {repo}/src/lib.rs\n\n## Goal\n", plugins.display())));
     for (task, file) in [
         ("env-codex", "environment.txt"),
         ("env-agy", "agy-environment.txt"),
@@ -1006,26 +1008,14 @@ fn worker_environment_allowlist_and_agy_read_tools() {
         assert!(!env.contains("should-be-removed"));
         assert_eq!(env.contains("XDG_CONFIG_HOME="), task == "env-agy");
     }
+    let env = fs::read_to_string(f.task("env-agy").join("agy-environment.txt")).unwrap();
+    assert!(env.contains("BATON_AGY_TOOLS=read_file,view_file,grep_search,finish"));
     // A read run inside git also writes nothing into the live repo.
     assert!(!f.repo.join(".agents").exists());
     let exclude = fs::read_to_string(f.repo.join(".git/info/exclude")).unwrap_or_default();
     assert!(!exclude.contains("baton"));
-    assert!(args.contains("--agent\nbaton-read-worker\n"));
-    let agent =
-        fs::read_to_string(user.join(".gemini/config/agents/baton-read-worker.md")).unwrap();
-    assert!(agent.starts_with("---\nname: baton-read-worker\n"));
-    assert!(agent.contains("excludeDefaultComponents: false\ninheritCustomizations: true\n"));
-    assert!(agent.contains("  - finish\n"));
-    for tool in [
-        "write_to_file",
-        "replace_file_content",
-        "multi_replace_file_content",
-        "run_command",
-        "list_dir",
-        "find_by_name",
-    ] {
-        assert!(!agent.contains(tool));
-    }
+    assert!(!args.contains("--agent"));
+    assert!(!user.join(".gemini/config/agents/baton-read-worker.md").exists());
 }
 
 #[test]
@@ -1092,7 +1082,7 @@ fn agy_custom_worktree_location_accept_and_drop_from_other_cwd() {
             fs::canonicalize(&worktree).unwrap(),
             fs::canonicalize(f.dir.join("custom-wt").join(id)).unwrap()
         );
-        assert!(worktree.join(".agents/agents/baton-worker.md").exists());
+        assert!(!worktree.join(".agents/agents/baton-worker.md").exists());
         assert!(!f.home.join("wt").join(id).exists());
         let managed = f
             .command()
@@ -1661,4 +1651,32 @@ fn codex_rollout_updates_status_before_completion_and_final_usage_wins() {
         serde_json::json!({"input":190369,"cached":156288,"output":5927})
     );
     assert_eq!(f.read("live", "status.json")["quota"], "5h 34% · wk 7%");
+}
+
+#[test]
+fn agy_gate_and_silent_guards() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let call = |args: &[&str], tools: Option<&str>| {
+        let mut cmd = f.command();
+        cmd.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+        if let Some(tools) = tools {
+            cmd.env("BATON_AGY_TOOLS", tools);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}},"workspacePaths":["/tmp"]}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["decision"].clone()
+    };
+    // A Claude guard that allows prints nothing; that is an allow, not a failed hook.
+    let silent = ["hook-adapt", "--from", "agy", "--event", "PreToolUse", "--", "/bin/sh", "-c", "cat >/dev/null"];
+    assert_eq!(call(&silent, None), "allow");
+    assert_eq!(call(&["agy-gate"], None), "allow");
+    assert_eq!(call(&["agy-gate"], Some("read_file,finish")), "deny");
+    assert_eq!(call(&["agy-gate"], Some("run_command,finish")), "allow");
 }

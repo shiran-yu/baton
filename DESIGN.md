@@ -148,25 +148,30 @@ No `--ephemeral`: the rollout under `~/.codex/sessions/` carries live `token_cou
   one, and any other `--model` is used as given. A model listed bare gets no `--effort` (agy
   refuses one). agy's Claude 5.5 models draw on the `3p` buckets and run only when `--model` names
   them. A failed listing leaves the choice to the quota.
-- Worker agent: `excludeDefaultComponents: false`, `inheritCustomizations: true`,
-  `subagent: false`, and a YAML tool list. It inherits the user's skills, rules, plugins (24
-  synced by `baton sync --to agy`) and their hooks, and agy's default prompt sections list the
-  skills (with `excludeDefaultComponents: true` the skills load but go unlisted). agy still
-  declares only the listed tools plus its own `manage_task`, read from the stored prompt of real
-  read runs on 2026-10-29 (`init.tools` lists all 60 tools whatever the agent). A two-line read
-  brief on Opus took 13,082 input tokens (10,307 cached), 735 output, 20 s, and reading a skill
-  file under `~/.gemini/config/plugins/` was allowed. Edit tasks write `baton-worker` into the
-  worktree as `.agents/agents/baton-worker.md` (excluded from git via `.git/info/exclude`). Read
-  tasks, in git or not, write nothing into the user's folder: they use the global
-  `~/.gemini/config/agents/baton-read-worker.md`, which agy loads from any cwd.
-- Edit tasks get `[view_file, list_dir, find_by_name, grep_search, write_to_file,
-  replace_file_content, multi_replace_file_content, finish]`; read tasks get only `[view_file,
-  grep_search, finish]`, so baton expands the brief's `## Files` into at most 200 absolute paths
+- Worker agent: agy's **default agent**, never `--agent`. Since agy 1.5.17 custom agents
+  (`--agent`, `.agents/agents/*`, `~/.gemini/config/agents/*`, plugin agents) are billed at 4x
+  (google-antigravity/antigravity-cli#1890, confirmed intentional); until 2026-11-29 baton's
+  `baton-worker`/`baton-read-worker` agents put 163 of 168 local agy sessions on that tier. The
+  agents' instructions now open the first message, and their tool lists became a PreToolUse hook:
+  baton keeps a `baton-gate` entry in `~/.gemini/config/hooks.json` (merged, other keys kept) that
+  allows at once when `BATON_AGY_TOOLS` is unset (the user's own sessions) and otherwise runs
+  `baton agy-gate`, which allows only the listed tool names and fails closed. Global, because a
+  workspace hook would have to be written into the user's folder on read runs. The hook sees
+  agy's canonical names (`read_file`, `write_file`, `edit_file`), so both name sets are listed.
+  As a backstop each run passes `--settings` denying `command(*)`, `mcp(*)`, `read_url(*)`,
+  `execute_url(*)` and `download_url(*)`. `--json-schema` still returns `structured_output` on
+  the default agent (it has `finish`). Measured 2026-11-29 on agy 1.5.20 (Claude Sonnet 5.5,
+  low): read and edit runs log `agentScript=false`, finish `done`/verified, about 29k-37k input
+  tokens per turn (mostly cached); a denied tool shows as `tool call denied by pre-tool hook`,
+  which is not counted as a permission block. The default agent hands Claude and GPT models a
+  shell-style tool set without grep or listing tools, so on those models workers search less.
+- Edit tasks may use `[read_file/view_file, list_dir, find_by_name, grep_search,
+  write_file/write_to_file, edit_file/replace_file_content, multi_replace_file_content, finish]`;
+  read tasks only `[read_file/view_file, grep_search, finish]`, so baton expands the brief's
+  `## Files` into at most 200 absolute paths
   (git's file list, else a walk from each pattern's literal leading folder that prunes folders no
-  pattern can reach, within 50,000 entries; a cut list says so). No `run_command`: headless agy
-  soft-denies shell commands that are not allowlisted, and baton reruns the acceptance commands
-  itself, so the worker never needs a shell. `finish` is required, or `--json-schema` returns no
-  `structured_output`.
+  pattern can reach, within 50,000 entries; a cut list says so). No `run_command`: baton reruns
+  the acceptance commands itself, so the worker never needs a shell.
 - Read runs pass `--add-dir <root>` and open the first message with the absolute root. Reads
   outside it are refused twice: by the prompt, and by agy's headless soft-deny of file access
   outside the workspace (measured 2026-10-29, agy 1.4.9: `view_file /etc/os-release` gave
@@ -175,7 +180,7 @@ No `--ephemeral`: the rollout under `~/.codex/sessions/` carries live `token_cou
 - One long-lived process per task, so fix rounds hit the prompt cache (agy caches only once the
   context passes ~17k tokens; `--conversation` resume reloads everything uncached):
   ```
-  agy --input-format stream-json --output-format stream-json --agent baton-worker
+  agy --input-format stream-json --output-format stream-json --settings <deny json>
       --model <model> [--effort <effort>] --mode accept-edits
       --json-schema <schema> --print-timeout <secs>s  < (baton writes {"event":"user",...} lines)
   ```

@@ -214,6 +214,12 @@ fn preamble(meta: &Meta, files: &[String]) -> String {
         root = meta.worktree,
         plugins = usage::user_home().join(".gemini/config/plugins").display()
     );
+    // The custom agents' instructions, now that workers run agy's default agent.
+    text.push_str(if meta.mode == "read" {
+        "Read only: never create or edit files and never run commands. Call finish with the result object.\n"
+    } else {
+        "Stay inside the files listed in the brief. Never run commands; baton runs the acceptance commands. Call finish with the result object.\n"
+    });
     // Read agents have no listing or file search tools, so name the files explicitly.
     if meta.mode == "read" {
         let (paths, more) = listed(root, files);
@@ -371,70 +377,95 @@ fn walk(
     true
 }
 
-// Returns the agent name for --agent.
-fn agent(meta: &Meta) -> Res<&'static str> {
-    let mut tools = vec!["view_file"];
+// agy bills custom agents (`--agent`, `.agents/agents/*`, `~/.gemini/config/agents/*`) at 4x the
+// default agent since 1.5.17 (google-antigravity/antigravity-cli#1890), so workers run the default
+// agent. Its tools are cut down by a PreToolUse hook that allows only these names; the hook sees
+// agy's canonical names (read_file, write_file, edit_file), the older names are kept for safety.
+const READ_TOOLS: &[&str] = &["read_file", "view_file", "grep_search", "finish"];
+const EDIT_TOOLS: &[&str] = &[
+    "read_file",
+    "view_file",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "write_file",
+    "write_to_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "finish",
+];
+// Backstop if a hook is skipped: no shell, MCP or web, whatever the user's agy settings allow.
+const DENY: &str = r#"{"permissions":{"deny":["command(*)","mcp(*)","read_url(*)","execute_url(*)","download_url(*)"]}}"#;
+pub const GATE_ENV: &str = "BATON_AGY_TOOLS";
+
+fn tools(meta: &Meta) -> &'static [&'static str] {
     if meta.mode == "edit" {
-        tools.extend([
-            "list_dir",
-            "find_by_name",
-            "grep_search",
-            "write_to_file",
-            "replace_file_content",
-            "multi_replace_file_content",
-        ]);
+        EDIT_TOOLS
     } else {
-        tools.push("grep_search");
+        READ_TOOLS
     }
-    tools.push("finish");
-    let tools = tools
-        .iter()
-        .map(|tool| format!("  - {tool}\n"))
-        .collect::<String>();
-    if meta.mode == "read" {
-        // Read runs write nothing into the user's folder or repo; agy also loads its global agents dir.
-        let home = usage::user_home();
-        if home.as_os_str().is_empty() {
-            return Err(Error::usage("HOME must be set for agy read mode"));
-        }
-        let dir = home.join(".gemini/config/agents");
-        let path = dir.join("baton-read-worker.md");
-        // The user's skills, rules, plugins and hooks load, and agy's default prompt sections list
-        // the skills; agy still declares only these tools plus its manage_task (measured 2026-10-29).
-        // let content = format!("---\nname: baton-read-worker\ndescription: Read-only baton worker\nexcludeDefaultComponents: false\ninheritCustomizations: true\nsubagent: false\ntools:\n{tools}---\nRead only inside the workspace root named in the first message. Never run commands. Call finish with the result object.\n");
-        let content = format!("---\nname: baton-read-worker\ndescription: Read-only baton worker\nexcludeDefaultComponents: false\ninheritCustomizations: true\nsubagent: false\ntools:\n{tools}---\nRead only inside the workspace root named in the first message, and the skill files it allows. Never run commands. Call finish with the result object.\n");
-        if fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
-            fs::create_dir_all(&dir)?;
-            // Rename so a concurrent agy never reads a half-written agent.
-            let temp = dir.join(format!(".baton-read-worker.{}.tmp", std::process::id()));
-            fs::write(&temp, &content)?;
-            fs::rename(&temp, &path)?;
-        }
-        return Ok("baton-read-worker");
+}
+
+// The hook lives in agy's global hooks file, so it covers read runs in the user's own folder and
+// worktrees outside trusted workspaces. Without BATON_AGY_TOOLS (the user's own sessions) it
+// allows at once and never starts baton.
+fn gate_command(baton: &Path) -> String {
+    let quoted = baton.display().to_string().replace('\'', "'\\''");
+    format!("[ -z \"${GATE_ENV}\" ] && echo '{{\"decision\":\"allow\"}}' || '{quoted}' agy-gate")
+}
+
+fn install_gate() -> Res<()> {
+    let home = usage::user_home();
+    if home.as_os_str().is_empty() {
+        return Err(Error::usage("HOME must be set for agy runs"));
     }
-    let cwd = Path::new(&meta.worktree);
-    let relative = ".agents/agents/baton-worker.md";
-    let common = git::run(cwd, &["rev-parse", "--git-common-dir"])?;
-    let common = cwd.join(common.trim());
-    fs::create_dir_all(common.join("info"))?;
-    let exclude = common.join("info/exclude");
-    let content = fs::read_to_string(&exclude).unwrap_or_default();
-    let pattern = format!("/{relative}");
-    if !content.lines().any(|line| line == pattern) {
-        // A leading newline also handles an existing file without a final newline.
-        writeln!(
-            OpenOptions::new().create(true).append(true).open(exclude)?,
-            "\n{pattern}"
-        )?;
+    let path = home.join(".gemini/config/hooks.json");
+    let mut hooks = match fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(&text)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| Error::new(1, format!("{} is not a JSON object; baton will not overwrite it", path.display())))?,
+        _ => json!({}),
+    };
+    let baton = std::env::current_exe()?;
+    let entry = json!({
+        "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": gate_command(&baton), "timeout": 10}]}]
+    });
+    if hooks["baton-gate"] == entry {
+        return Ok(());
     }
-    fs::create_dir_all(cwd.join(".agents/agents"))?;
-    fs::write(cwd.join(relative), format!("---\nname: baton-worker\ndescription: Bounded baton worker\nexcludeDefaultComponents: false\ninheritCustomizations: true\nsubagent: false\ntools:\n{tools}---\nStay inside the files listed in the brief. Never run commands; baton runs the acceptance commands. Call finish with the result object.\n"))?;
-    Ok("baton-worker")
+    hooks["baton-gate"] = entry;
+    fs::create_dir_all(path.parent().unwrap())?;
+    // Rename so a concurrent agy never reads a half-written file.
+    let temp = path.with_file_name(format!(".hooks.json.baton.{}.tmp", std::process::id()));
+    fs::write(&temp, serde_json::to_string_pretty(&hooks)?)?;
+    fs::rename(&temp, &path)?;
+    Ok(())
+}
+
+/// `baton agy-gate`: agy's PreToolUse hook for worker runs. Fails closed.
+pub fn gate() -> Res<i32> {
+    let allowed = std::env::var(GATE_ENV).unwrap_or_default();
+    let mut text = String::new();
+    let name = std::io::stdin()
+        .read_to_string(&mut text)
+        .ok()
+        .and_then(|_| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|input| input["toolCall"]["name"].as_str().map(String::from));
+    let decision = match name {
+        _ if allowed.is_empty() => json!({"decision": "allow"}),
+        Some(name) if allowed.split(',').any(|tool| tool == name) => json!({"decision": "allow"}),
+        Some(name) => json!({"decision": "deny", "reason": format!("baton: {name} is not available in this run; use only {allowed}")}),
+        None => json!({"decision": "deny", "reason": "baton: unreadable tool call"}),
+    };
+    println!("{decision}");
+    Ok(0)
 }
 
 impl Agy {
     pub fn new(dir: &Path, meta: &Meta, files: &[String]) -> Res<Self> {
-        let name = agent(meta)?;
+        install_gate()?;
         fs::write(dir.join("schema.json"), codex::SCHEMA)?;
         let binary = std::env::var_os("BATON_AGY").unwrap_or_else(|| "agy".into());
         let binary =
@@ -449,8 +480,8 @@ impl Agy {
             "stream-json",
             "--output-format",
             "stream-json",
-            "--agent",
-            name,
+            "--settings",
+            DENY,
             "--model",
             &meta.model,
         ]);
@@ -467,6 +498,7 @@ impl Agy {
             command.arg("--add-dir").arg(&meta.worktree);
         }
         codex::scrub(&mut command, &meta.task);
+        command.env(GATE_ENV, tools(meta).join(","));
         if let Some(value) = std::env::var_os("XDG_CONFIG_HOME") {
             command.env("XDG_CONFIG_HOME", value);
         }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 pub enum Cli {
     Sync(crate::sync::Options),
     HookAdapt(crate::hook_adapt::Options),
+    AgyGate,
     Run(Run),
     Route(Route),
     Scorecard {
@@ -153,6 +154,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             }
             Ok(Cli::Sync(options))
         }
+        "agy-gate" => Ok(Cli::AgyGate),
         "hook-adapt" => {
             let (mut host, mut event) = (String::new(), String::new());
             let mut command = Vec::new();
