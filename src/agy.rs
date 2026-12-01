@@ -55,15 +55,18 @@ pub struct Agy {
 // listed effort (Argon high, Neon and Hydrogen xhigh today).
 // Superseded 2026-11-24 (user): Carbon first (listed since agy 1.5.16 as low, medium, high), then
 // Argon, Neon, Hydrogen, Flash; each at its highest listed effort (Carbon high).
+// Superseded 2026-12-01 (user, Google AI Ultra): agy 1.5.21 lists neither Argon nor Flash (the
+// models page: Enterprise only), so Carbon, Neon, Hydrogen, each at its highest listed effort.
 pub const CARBON: &str = "gemini-4-carbon";
 pub const ARGON: &str = "gemini-4-argon";
 pub const NEON: &str = "gemini-4-neon";
 pub const HYDROGEN: &str = "gemini-4-hydrogen";
+#[cfg(test)] // Enterprise-only since 2026-12-01: only the tests' older lists name it
 pub const FLASH: &str = "gemini-3.8-flash";
 // Strongest first: a model agy does not list falls back to the next one it does.
 // pub const MODELS: [&str; 3] = [ARGON, HYDROGEN, FLASH];
 // pub const MODELS: [&str; 4] = [ARGON, NEON, HYDROGEN, FLASH];
-pub const MODELS: [&str; 5] = [CARBON, ARGON, NEON, HYDROGEN, FLASH];
+pub const MODELS: [&str; 3] = [CARBON, NEON, HYDROGEN];
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 // Tool-like work went to Hydrogen until 2026-11-18; a review is always judgement.
@@ -82,7 +85,7 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 // }
 pub fn tiers(_task_type: &str, _difficulty: u8) -> Vec<&'static str> {
     // vec![ARGON, NEON, HYDROGEN]
-    vec![CARBON, ARGON, NEON, HYDROGEN]
+    vec![CARBON, NEON, HYDROGEN]
 }
 
 /// Whether a `/usage` bucket meters a model. On Pro, Argon has its own weekly bucket; the other
@@ -133,8 +136,8 @@ pub fn choose(model: &str, effort: Option<String>) -> (String, Option<String>) {
     pick(model, effort, &offered())
 }
 
-/// The policy's first model that agy lists and `allowed` (the quota) passes, else Flash, each at
-/// its highest listed effort.
+/// The policy's first model that agy lists and `allowed` (the quota) passes, else the chain's
+/// last (agy then refuses it with its own quota message), each at its highest listed effort.
 pub fn policy(tiers: &[&str], allowed: impl Fn(&str) -> bool) -> (String, Option<String>) {
     first(tiers, allowed, &offered())
 }
@@ -151,7 +154,7 @@ fn first(
     let model = tiers
         .iter()
         .find(|model| offered(model) && allowed(model))
-        .unwrap_or(&FLASH);
+        .unwrap_or(tiers.last().unwrap_or(&HYDROGEN));
     pick(model, None, listed)
 }
 
@@ -921,18 +924,24 @@ mod tests {
     const PRO_NEON: &str = "gemini-4-neon-high gemini-4-neon-xhigh gemini-4-neon-medium gemini-4-neon-low gemini-4-argon-medium gemini-4-argon-high gemini-4-argon-low gemini-4-hydrogen-high gemini-4-hydrogen-xhigh gemini-4-hydrogen-medium gemini-4-hydrogen-low gemini-pro-orchestrator-neon gemini-pro-orchestrator-g1-pro gemini-3.8-flash-high gemini-3.8-flash-medium gemini-3.8-flash-low claude-opus-5-5-low claude-opus-5-5-medium claude-opus-5-5-high claude-sonnet-5-5-low claude-sonnet-5-5-medium claude-sonnet-5-5-high gpt-oss-120b-medium";
     // `agy models` on 2026-11-24 (agy 1.5.16): Carbon added, its highest effort high.
     const PRO_CARBON: &str = "gemini-4-neon-high gemini-4-neon-xhigh gemini-4-neon-medium gemini-4-neon-low gemini-4-carbon-medium gemini-4-carbon-high gemini-4-carbon-low gemini-4-argon-medium gemini-4-argon-high gemini-4-argon-low gemini-4-hydrogen-high gemini-4-hydrogen-xhigh gemini-4-hydrogen-medium gemini-4-hydrogen-low gemini-pro-orchestrator-neon gemini-pro-orchestrator gemini-pro-orchestrator-argon gemini-3.8-flash-high gemini-3.8-flash-medium gemini-3.8-flash-low claude-opus-5-5-low claude-opus-5-5-medium claude-opus-5-5-high claude-sonnet-5-5-low claude-sonnet-5-5-medium claude-sonnet-5-5-high gpt-oss-120b-medium";
+    // `agy models` on 2026-12-01 (agy 1.5.21, Google AI Ultra): no Argon, no Flash, no GPT-OSS.
+    const ULTRA: &str = "gemini-4-neon-high gemini-4-neon-xhigh gemini-4-neon-medium gemini-4-neon-low gemini-4-carbon-medium gemini-4-carbon-high gemini-4-carbon-low gemini-4-hydrogen-high gemini-4-hydrogen-xhigh gemini-4-hydrogen-medium gemini-4-hydrogen-low gemini-pro-orchestrator-neon gemini-pro-orchestrator gemini-pro-orchestrator-argon claude-opus-5-5-low claude-opus-5-5-medium claude-opus-5-5-high claude-sonnet-5-5-low claude-sonnet-5-5-medium claude-sonnet-5-5-high";
 
     #[test]
     fn explicit_model_falls_back_at_its_highest_listed_effort() {
         let pro = list(PRO);
-        let flash = list("gemini-3.8-flash-high gemini-3.8-flash-medium gemini-3.8-flash-low");
+        let hydrogen = list("gemini-4-hydrogen-high gemini-4-hydrogen-xhigh");
         let some = |m: &str, e: &str| (m.to_string(), Some(e.to_string()));
         assert_eq!(pick(ARGON, None, &pro), some(ARGON, "high"));
         assert_eq!(pick(HYDROGEN, None, &pro), some(HYDROGEN, "xhigh"));
         assert_eq!(pick(NEON, None, &list(PRO_NEON)), some(NEON, "xhigh"));
         assert_eq!(pick(CARBON, None, &list(PRO_CARBON)), some(CARBON, "high"));
-        // Carbon not listed (before 2026-11-24): Argon, the next of MODELS.
-        assert_eq!(pick(CARBON, None, &list(PRO_NEON)), some(ARGON, "high"));
+        // Carbon not listed (before 2026-11-24): Neon, the next of MODELS.
+        assert_eq!(pick(CARBON, None, &list(PRO_NEON)), some(NEON, "xhigh"));
+        // Ultra (2026-12-01): Carbon at high, Neon at xhigh; Argon is no longer listed and gets no effort.
+        assert_eq!(pick(CARBON, None, &list(ULTRA)), some(CARBON, "high"));
+        assert_eq!(pick(NEON, None, &list(ULTRA)), some(NEON, "xhigh"));
+        assert_eq!(pick(ARGON, None, &list(ULTRA)), (ARGON.into(), None));
         // Neon not listed (2026-11-13): Hydrogen, the next of MODELS.
         assert_eq!(pick(NEON, None, &pro), some(HYDROGEN, "xhigh"));
         // An argon-xhigh listed later is picked up; the caller's effort wins.
@@ -941,8 +950,8 @@ mod tests {
         assert_eq!(pick(HYDROGEN, Some("medium".into()), &pro), some(HYDROGEN, "medium"));
         assert_eq!(pick("claude-opus-5-5", None, &pro), some("claude-opus-5-5", "high"));
         // A model agy no longer lists falls back along MODELS, keeping the caller's effort.
-        assert_eq!(pick(ARGON, None, &flash), some(FLASH, "high"));
-        assert_eq!(pick(ARGON, Some("low".into()), &flash), some(FLASH, "low"));
+        assert_eq!(pick(CARBON, None, &hydrogen), some(HYDROGEN, "xhigh"));
+        assert_eq!(pick(CARBON, Some("low".into()), &hydrogen), some(HYDROGEN, "low"));
         // A model outside baton's list is kept; a bare one gets no effort; an empty list changes nothing.
         assert_eq!(pick("custom", None, &pro), ("custom".into(), None));
         assert_eq!(pick("gpt-oss-120b-medium", Some("low".into()), &pro), ("gpt-oss-120b-medium".into(), None));
@@ -961,37 +970,25 @@ mod tests {
 
     #[test]
     fn policy_tiers_quota_and_last_fallback() {
-        // let pro = list(PRO);
-        let pro = list(PRO_NEON);
+        let ultra = list(ULTRA);
         let some = |m: &str, e: &str| (m.to_string(), Some(e.to_string()));
         let all = |_: &str| true;
         let judgement = tiers("implement", 2);
-        assert_eq!(first(&judgement, all, &pro), some(ARGON, "high"));
-        assert_eq!(first(&tiers("review", 1), all, &pro), some(ARGON, "high"));
-        // Argon used up: Hydrogen stands in, at its highest effort.
-        // assert_eq!(first(&judgement, |m: &str| m != ARGON, &pro), some(HYDROGEN, "xhigh"));
-        // for (kind, d) in [("mechanical", 1), ("docs", 1), ("research", 2), ("bugfix", 1)] {
-        //     assert_eq!(first(&tiers(kind, d), all, &pro), some(HYDROGEN, "xhigh"), "{kind}");
-        // }
-        // Since 2026-11-18 tool work takes the same chain; Argon used up: Neon, then Hydrogen.
-        for (kind, d) in [("mechanical", 1), ("docs", 1), ("research", 2), ("bugfix", 1)] {
-            assert_eq!(first(&tiers(kind, d), all, &pro), some(ARGON, "high"), "{kind}");
+        // One chain for every task (2026-11-18); since 2026-12-01 Carbon, Neon, Hydrogen.
+        for (kind, d) in [("implement", 2), ("review", 1), ("mechanical", 1), ("docs", 1), ("research", 2), ("bugfix", 1)] {
+            assert_eq!(first(&tiers(kind, d), all, &ultra), some(CARBON, "high"), "{kind}");
         }
-        assert_eq!(first(&judgement, |m: &str| m != ARGON, &pro), some(NEON, "xhigh"));
-        assert_eq!(first(&judgement, |m: &str| m == HYDROGEN, &pro), some(HYDROGEN, "xhigh"));
-        // Neon not listed (the 2026-11-13 list): Hydrogen after Argon.
-        assert_eq!(first(&judgement, |m: &str| m != ARGON, &list(PRO)), some(HYDROGEN, "xhigh"));
-        // Neither listed, or no quota for either: Flash at its highest.
-        let flash = list("gemini-3.8-flash-high gemini-3.8-flash-medium gemini-3.8-flash-low");
-        assert_eq!(first(&judgement, all, &flash), some(FLASH, "high"));
-        assert_eq!(first(&judgement, |_: &str| false, &pro), some(FLASH, "high"));
+        assert!(!judgement.contains(&ARGON) && !judgement.contains(&FLASH));
+        assert_eq!(first(&judgement, |m: &str| m != CARBON, &ultra), some(NEON, "xhigh"));
+        assert_eq!(first(&judgement, |m: &str| m == HYDROGEN, &ultra), some(HYDROGEN, "xhigh"));
+        // Carbon not listed (the 2026-11-18 list): Neon; Neon not listed either (2026-11-13): Hydrogen.
+        assert_eq!(first(&judgement, all, &list(PRO_NEON)), some(NEON, "xhigh"));
+        assert_eq!(first(&judgement, all, &list(PRO)), some(HYDROGEN, "xhigh"));
+        // No quota for any: the chain's last, which agy refuses with its own message.
+        assert_eq!(first(&judgement, |_: &str| false, &ultra), some(HYDROGEN, "xhigh"));
         // agy models failed: the quota alone decides, and agy picks the effort.
-        // assert_eq!(first(&judgement, all, &[]), (ARGON.to_string(), None));
         assert_eq!(first(&judgement, all, &[]), (CARBON.to_string(), None));
-        // Since 2026-11-24 Carbon leads where agy lists it; used up, Argon.
-        let carbon = list(PRO_CARBON);
-        assert_eq!(first(&judgement, all, &carbon), some(CARBON, "high"));
-        assert_eq!(first(&judgement, |m: &str| m != CARBON, &carbon), some(ARGON, "high"));
+        assert_eq!(first(&judgement, all, &list(PRO_CARBON)), some(CARBON, "high"));
         // assert!(meters(ARGON, "gemini-argon-wtu-weekly") && !meters(ARGON, "gemini-weekly"));
         // for bucket in ["gemini-weekly", "gemini-5h"] {
         //     assert!(meters(HYDROGEN, bucket) && meters(FLASH, bucket) && !meters(ARGON, bucket));

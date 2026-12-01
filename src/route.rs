@@ -796,12 +796,13 @@ mod tests {
     // Since 2026-11-13 (user): agy's model policy (agy.rs), each model gated by its own buckets.
     // Since 2026-11-18 (user): one chain for every task, Argon, then Neon, then Hydrogen.
     // Since 2026-11-24 (user): Carbon first; here with the Pro buckets of 2026-11-13 (an Argon bucket).
+    // Since 2026-12-01 (user, Google AI Ultra): Carbon, Neon, Hydrogen; Argon is not in the chain.
     #[test]
     // fn agy_routes_argon_for_judgement_and_hydrogen_for_tool_work() {
     //     use crate::agy::{ARGON, HYDROGEN};
-    fn agy_routes_argon_then_neon_then_hydrogen() {
+    fn agy_routes_carbon_then_neon_then_hydrogen() {
         // use crate::agy::{ARGON, HYDROGEN, NEON};
-        use crate::agy::{ARGON, CARBON, HYDROGEN, NEON};
+        use crate::agy::{CARBON, HYDROGEN, NEON};
         let mut u = usage();
         u.0["codex"]["error"] = json!("usage limit reached");
         u.0["agy"]["windows"].as_array_mut().unwrap().extend([
@@ -827,7 +828,7 @@ mod tests {
         assert!(review.choice.effort.is_none());
         // assert_eq!(agy(&review), [(ARGON.to_string(), true), (HYDROGEN.to_string(), false)]);
         // let chain = [(ARGON.to_string(), true), (NEON.to_string(), false), (HYDROGEN.to_string(), false)];
-        let chain = [(CARBON.to_string(), true), (ARGON.to_string(), false), (NEON.to_string(), false), (HYDROGEN.to_string(), false)];
+        let chain = [(CARBON.to_string(), true), (NEON.to_string(), false), (HYDROGEN.to_string(), false)];
         assert_eq!(agy(&review), chain);
         let mechanical = route("Rename the widget", &u);
         // assert_eq!(mechanical.choice.model.as_deref(), Some(HYDROGEN));
@@ -843,7 +844,7 @@ mod tests {
         // assert_eq!(review.choice.model.as_deref(), Some(HYDROGEN));
         // assert_eq!(review.choice.model.as_deref(), Some(NEON));
         assert_eq!(review.choice.model.as_deref(), Some(CARBON));
-        assert!(agy(&review).contains(&(ARGON.to_string(), false)));
+        assert!(agy(&review).contains(&(NEON.to_string(), false)));
         assert!(agy(&review).contains(&(HYDROGEN.to_string(), false)));
         // The Gemini group's 5 h bucket is the tighter one and gates Hydrogen.
         // It gates Neon too; with Argon out as well, no agy model is eligible.
@@ -864,7 +865,7 @@ mod tests {
     // Since 2026-11-24: agy 1.5.16 lists no Argon bucket; one Gemini group meters every Gemini model.
     #[test]
     fn agy_routes_carbon_first_on_one_gemini_group() {
-        use crate::agy::{ARGON, CARBON};
+        use crate::agy::{CARBON, NEON};
         let mut u = usage();
         u.0["codex"]["error"] = json!("usage limit reached");
         u.0["agy"]["windows"].as_array_mut().unwrap().extend([
@@ -874,12 +875,12 @@ mod tests {
         let b = brief("Review the parser", "src/main.rs", "true");
         let route = |u: &Usage| recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read");
         assert_eq!(route(&u).choice.model.as_deref(), Some(CARBON));
-        // The group used up: Argon is out with Carbon, gated by the same 5 h bucket, and agy is not chosen.
+        // The group used up: Neon is out with Carbon, gated by the same 5 h bucket, and agy is not chosen.
         u.0["agy"]["windows"][1]["used"] = json!(0.999);
         let r = route(&u);
-        let argon = r.candidates.iter().find(|c| c.model.as_deref() == Some(ARGON)).unwrap();
-        assert_eq!(argon.window.as_deref(), Some("gemini-5h"));
-        assert!(argon.score.is_none());
+        let neon = r.candidates.iter().find(|c| c.model.as_deref() == Some(NEON)).unwrap();
+        assert_eq!(neon.window.as_deref(), Some("gemini-5h"));
+        assert!(neon.score.is_none());
         assert_ne!(r.choice.agent, "agy");
     }
 }

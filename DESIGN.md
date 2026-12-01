@@ -133,6 +133,9 @@ No `--ephemeral`: the rollout under `~/.codex/sessions/` carries live `token_cou
   which would hide the worktree's worker agent; and outside a trusted workspace agy soft-denies even
   reads, so `baton setup` adds `read_file(<root>/)` and `write_file(<root>/)` to agy's
   `permissions.allow`. Codex worktrees stay under `$BATON_HOME/wt/`.
+- Since 2026-12-01 (user, Google AI Ultra) the chain is Carbon, Neon, Hydrogen: agy 1.5.21 lists
+  neither Argon nor Gemini 3.8 Flash (Enterprise only on Antigravity's models page), so both left
+  it, and with no quota for any model the run names Hydrogen and agy refuses it itself.
 - Since 2026-11-24 (user) the chain starts with Carbon (`gemini-4-carbon`, at `high`, the highest
   effort `agy models` lists for it), then Argon, Neon, Hydrogen as below; a model agy does not list
   is skipped. The text below is the policy of 2026-11-18.

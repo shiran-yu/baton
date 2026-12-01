@@ -608,7 +608,7 @@ fn agy_verified_worker_agent_and_exact_exclusion() {
     assert!(String::from_utf8_lossy(&changed.stdout).contains(".agents/plugins/tracked.md"));
     let task = f.task("agy");
     let args = fs::read_to_string(task.join("agy-argv.txt")).unwrap();
-    // Argon for judgement work (user 2026-11-13), at the highest effort `agy models` lists.
+    // Carbon, the chain's first (user 2026-11-24, 2026-12-01), at the highest effort `agy models` lists.
     assert_eq!(
         args.lines().collect::<Vec<_>>(),
         vec![
@@ -621,7 +621,7 @@ fn agy_verified_worker_agent_and_exact_exclusion() {
             "--model",
             // "claude-opus-4-6-thinking",
             // "gemini-3.8-flash",
-            "gemini-4-argon",
+            "gemini-4-carbon",
             "--effort",
             "high",
             "--mode",
@@ -635,7 +635,7 @@ fn agy_verified_worker_agent_and_exact_exclusion() {
     // assert_eq!(result["model"], "claude-opus-4-6-thinking");
     // assert_eq!(result["effort"], "");
     // assert_eq!(result["model"], "gemini-3.8-flash");
-    assert_eq!(result["model"], "gemini-4-argon");
+    assert_eq!(result["model"], "gemini-4-carbon");
     assert_eq!(result["effort"], "high");
     assert!(task.join("agy-closed").exists());
     assert_eq!(f.read("agy", "meta.json")["thread_id"], "fake-agy");
@@ -690,13 +690,13 @@ fn agy_runs_carbon_first_at_its_highest_effort() {
 #[test]
 fn agy_falls_back_to_the_next_listed_model() {
     let f = Fixture::new();
-    // After the Claude 4.6 models leave agy: Gemini at its highest listed effort.
+    // Carbon and Neon not listed: Hydrogen, the chain's next, at its highest listed effort.
     for (id, extra, model, effort) in [
-        ("gone", vec![], "gemini-3.8-flash", Some("high")),
+        ("gone", vec![], "gemini-4-hydrogen", Some("xhigh")),
         (
             "low",
             vec!["--effort", "low"],
-            "gemini-3.8-flash",
+            "gemini-4-hydrogen",
             Some("low"),
         ),
         (
@@ -710,7 +710,7 @@ fn agy_falls_back_to_the_next_listed_model() {
             .command()
             .env(
                 "FAKE_AGY_MODELS",
-                "gemini-3.8-flash-high gemini-3.8-flash-medium gemini-3.8-flash-low",
+                "gemini-4-hydrogen-high gemini-4-hydrogen-xhigh gemini-4-hydrogen-medium gemini-4-hydrogen-low",
             )
             .args(["run", "agy", "--task", id, "--brief"])
             .arg(f.brief(id, "Write a file", "true"))
@@ -734,25 +734,25 @@ fn agy_falls_back_to_the_next_listed_model() {
     // let args = fs::read_to_string(f.task("opus").join("agy-argv.txt")).unwrap();
     // assert!(args.contains("--model\nclaude-opus-4-6-thinking\n") && !args.contains("--effort"));
     // agy refuses --effort for a model it lists bare, so an explicit one is dropped there.
-    let out = run_agy(&f, "bare", "Write a file", "true", &["--model", "gpt-oss-120b-medium", "--effort", "low"]);
+    let out = run_agy(&f, "bare", "Write a file", "true", &["--model", "gemini-pro-orchestrator", "--effort", "low"]);
     code(&out, 0);
     let args = fs::read_to_string(f.task("bare").join("agy-argv.txt")).unwrap();
-    assert!(args.contains("--model\ngpt-oss-120b-medium\n") && !args.contains("--effort"));
+    assert!(args.contains("--model\ngemini-pro-orchestrator\n") && !args.contains("--effort"));
     // Pro plan (2026-11-13): tool work runs Hydrogen at its highest effort, xhigh; the caller's
     // --model and --effort win.
-    // Since 2026-11-18 tool work runs Argon first too, at its highest effort, high.
+    // Since 2026-11-18 tool work runs the chain's first too; since 2026-12-01 Carbon, at high.
     for (id, goal, extra, model, effort) in [
         // ("tool", "Rename the widget", vec![], "gemini-4-hydrogen", "xhigh"),
-        ("tool", "Rename the widget", vec![], "gemini-4-argon", "high"),
-        ("judge", "Write a file", vec!["--effort", "medium"], "gemini-4-argon", "medium"),
-        ("pick", "Rename the widget", vec!["--model", "gemini-4-argon"], "gemini-4-argon", "high"),
+        ("tool", "Rename the widget", vec![], "gemini-4-carbon", "high"),
+        ("judge", "Write a file", vec!["--effort", "medium"], "gemini-4-carbon", "medium"),
+        ("pick", "Rename the widget", vec!["--model", "gemini-4-neon"], "gemini-4-neon", "xhigh"),
     ] {
         let out = run_agy(&f, id, goal, "true", &extra);
         code(&out, 0);
         let args = fs::read_to_string(f.task(id).join("agy-argv.txt")).unwrap();
         assert!(args.contains(&format!("--model\n{model}\n--effort\n{effort}\n")), "{id} {args}");
     }
-    // Argon's weekly bucket used up: Hydrogen stands in.
+    // An Argon bucket used up (Pro, 2026-11-13) no longer gates the chain: Carbon stays first.
     fs::write(
         f.home.join("usage.json"),
         serde_json::json!({"agy":{"windows":[
@@ -766,9 +766,8 @@ fn agy_falls_back_to_the_next_listed_model() {
     let out = run_agy(&f, "spent", "Write a file", "true", &[]);
     code(&out, 0);
     // assert_eq!(json(&out)["model"], "gemini-4-hydrogen");
-    // Since 2026-11-18: Neon stands in, at xhigh.
-    assert_eq!(json(&out)["model"], "gemini-4-neon");
-    assert_eq!(json(&out)["effort"], "xhigh");
+    assert_eq!(json(&out)["model"], "gemini-4-carbon");
+    assert_eq!(json(&out)["effort"], "high");
 }
 
 #[test]
@@ -1177,8 +1176,7 @@ fn auto_runs_selected_worker_and_preserves_classification_on_fix() {
     // No 3p bucket in the cache, so agy routes to Gemini at its highest listed effort.
     // No Argon bucket in the cache, so agy routes to Hydrogen at its highest listed effort.
     // Since 2026-11-18: to Neon, the next of the chain, at xhigh.
-    // Since 2026-11-24 Argon without its own bucket is metered by the Gemini group's; the fake agy
-    // lists no Carbon, so Argon at high.
+    // Since 2026-12-01 the fake agy lists today's Ultra models, so Carbon at high.
     // for (agent, codex_used, model, effort) in [
     //     ("codex", 0.1, "gpt-6-astra", "xhigh"),
     for (agent, codex_used, agy_used, model, effort) in [
@@ -1187,7 +1185,7 @@ fn auto_runs_selected_worker_and_preserves_classification_on_fix() {
         // ("agy", 0.96, "gemini-4-hydrogen", "xhigh"),
         // ("agy", 0.96, "gemini-4-neon", "xhigh"),
         // ("agy", 0.96, 0.0, "gemini-4-neon", "xhigh"),
-        ("agy", 0.96, 0.0, "gemini-4-argon", "high"),
+        ("agy", 0.96, 0.0, "gemini-4-carbon", "high"),
     ] {
         let f = Fixture::new();
         // cache_usage(&f, codex_used);
