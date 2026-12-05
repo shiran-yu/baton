@@ -238,6 +238,15 @@ pub fn agy_allowed(usage: &Usage, model: &str, d: u8) -> bool {
     }
 }
 
+/// Whether every bucket metering `model` has at least agy::BALANCE of its window left (2026-12-05).
+/// With no cached agy usage at all, as for `agy_allowed`, the chain's order stands.
+pub fn agy_balanced(usage: &Usage, model: &str) -> bool {
+    match usage.quota("agy", model) {
+        Ok(q) => q.remaining >= crate::agy::BALANCE * crate::quota::BUDGET,
+        Err(_) => usage.source("agy").is_null(),
+    }
+}
+
 /// The user's worker order (2026-11-22): agy, then opencode (free DeepSeek), then Codex (free
 /// plan, no credit), then Copilot (premium requests).
 pub fn priority(agent: &str) -> u8 {
@@ -316,8 +325,18 @@ pub fn recommend(
     // Codex: the strongest model the account lists, at its highest effort (2026-11-21).
     let (codex_model, codex_effort) = usage.codex_model();
     let mut models = vec![("codex", codex_model.as_str())];
-    for model in crate::agy::tiers(&class.task_type, d) {
-        models.push(("agy", model));
+    // for model in crate::agy::tiers(&class.task_type, d) {
+    //     models.push(("agy", model));
+    // }
+    // Since 2026-12-05 (user): the task type's chain, its first tier with >= 25 % left in every
+    // bucket metering it moved to the front (the same order `baton run agy` applies).
+    let agy_chain = crate::agy::balanced(
+        &crate::agy::chain(&class.task_type),
+        |model| agy_allowed(usage, model, d),
+        |model| agy_balanced(usage, model),
+    );
+    for t in &agy_chain {
+        models.push(("agy", t.model));
     }
     // opencode's free DeepSeek at max (user 2026-11-22); priority() puts it between agy and codex.
     models.push(("opencode", crate::worker::OPENCODE_ALIAS));
@@ -341,8 +360,13 @@ pub fn recommend(
             )
             .unwrap_or_else(|| default_cost(agent, d))
         };
-        // agy's effort is the highest `agy models` lists, found at run time.
+        // agy's effort: the tier's own, else (None) the highest `agy models` lists, checked at run time.
         let effort = match agent {
+            "agy" => agy_chain
+                .iter()
+                .find(|t| t.model == model)
+                .and_then(|t| t.effort)
+                .map(String::from),
             // "codex" => Some(crate::codex::EFFORT.into()),
             "codex" => Some(codex_effort.clone()),
             "opencode" => Some(crate::worker::OPENCODE_EFFORT.into()),
@@ -383,7 +407,7 @@ pub fn recommend(
                     .iter()
                     .any(|o: &Candidate| o.agent == agent && o.score.is_some())
                 {
-                    c.skipped = Some(format!("a stronger {agent} model is eligible"));
+                    c.skipped = Some(format!("an earlier {agent} model of the policy is eligible"));
                 } else {
                     c.score = Some(
                         p * 2_f64.powi(i32::from(d) - 1) - cost / q.remaining * q.pace.max(1.0),
@@ -796,13 +820,12 @@ mod tests {
     // Since 2026-11-13 (user): agy's model policy (agy.rs), each model gated by its own buckets.
     // Since 2026-11-18 (user): one chain for every task, Argon, then Neon, then Hydrogen.
     // Since 2026-11-24 (user): Carbon first; here with the Pro buckets of 2026-11-13 (an Argon bucket).
-    // Since 2026-12-01 (user, Google AI Ultra): Carbon, Neon, Hydrogen; Argon is not in the chain.
+    // Since 2026-12-01 (user, Google AI Pro): Carbon, Neon, Hydrogen; Argon is not in the chain.
+    // Since 2026-12-05 (user): a chain per task type with quota balancing (agy::chain); the
+    // test of 2026-11-13 to 12-01 (one chain, Carbon, Neon, Hydrogen) is replaced by this one.
     #[test]
-    // fn agy_routes_argon_for_judgement_and_hydrogen_for_tool_work() {
-    //     use crate::agy::{ARGON, HYDROGEN};
-    fn agy_routes_carbon_then_neon_then_hydrogen() {
-        // use crate::agy::{ARGON, HYDROGEN, NEON};
-        use crate::agy::{CARBON, HYDROGEN, NEON};
+    fn agy_routes_by_task_type_and_balances_the_groups() {
+        use crate::agy::{CARBON, HYDROGEN, NEON, OPUS, SONNET};
         let mut u = usage();
         u.0["codex"]["error"] = json!("usage limit reached");
         u.0["agy"]["windows"].as_array_mut().unwrap().extend([
@@ -821,45 +844,45 @@ mod tests {
                 .map(|c| (c.model.clone().unwrap(), c.score.is_some()))
                 .collect()
         };
+        let pair = |m: &str, eligible: bool| (m.to_string(), eligible);
+        let choice = |r: &Routing| (r.choice.model.clone().unwrap(), r.choice.effort.clone());
+        let at = |m: &str, e: Option<&str>| (m.to_string(), e.map(String::from));
+        // Every bucket full: each type's first tier, with its own effort (None: highest listed).
         let review = route("Review the parser", &u);
-        // assert_eq!(review.choice.model.as_deref(), Some(ARGON));
-        assert_eq!(review.choice.model.as_deref(), Some(CARBON));
-        // agy's effort is the highest `agy models` lists, found at run time.
-        assert!(review.choice.effort.is_none());
-        // assert_eq!(agy(&review), [(ARGON.to_string(), true), (HYDROGEN.to_string(), false)]);
-        // let chain = [(ARGON.to_string(), true), (NEON.to_string(), false), (HYDROGEN.to_string(), false)];
-        let chain = [(CARBON.to_string(), true), (NEON.to_string(), false), (HYDROGEN.to_string(), false)];
-        assert_eq!(agy(&review), chain);
+        assert_eq!(choice(&review), at(CARBON, Some("high")));
+        assert_eq!(agy(&review), [pair(CARBON, true), pair(NEON, false), pair(OPUS, false), pair(HYDROGEN, false)]);
+        assert_eq!(review.candidates.iter().find(|c| c.agent == "agy" && c.score.is_none()).unwrap().skipped.as_deref(), Some("an earlier agy model of the policy is eligible"));
         let mechanical = route("Rename the widget", &u);
-        // assert_eq!(mechanical.choice.model.as_deref(), Some(HYDROGEN));
-        // assert_eq!(agy(&mechanical), [(HYDROGEN.to_string(), true)]);
-        // assert_eq!(mechanical.choice.model.as_deref(), Some(ARGON));
-        assert_eq!(mechanical.choice.model.as_deref(), Some(CARBON));
-        assert_eq!(agy(&mechanical), chain);
-        // Argon used up: Hydrogen stands in.
-        // Since 2026-11-18: Neon stands in.
-        // Since 2026-11-24: Carbon, on the Gemini group's buckets, stays first.
-        u.0["agy"]["windows"][1]["used"] = json!(0.999);
+        assert_eq!(choice(&mechanical), at(HYDROGEN, Some("low")));
+        assert_eq!(agy(&mechanical), [pair(HYDROGEN, true), pair(NEON, false), pair(SONNET, false)]);
+        assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
+        assert_eq!(choice(&route("Fix a crash", &u)), at(OPUS, None));
+        // The Gemini group's 5 h bucket under 25 %: work moves to the 3p group.
+        u.0["agy"]["windows"][2]["used"] = json!(0.8);
         let review = route("Review the parser", &u);
-        // assert_eq!(review.choice.model.as_deref(), Some(HYDROGEN));
-        // assert_eq!(review.choice.model.as_deref(), Some(NEON));
-        assert_eq!(review.choice.model.as_deref(), Some(CARBON));
-        assert!(agy(&review).contains(&(NEON.to_string(), false)));
-        assert!(agy(&review).contains(&(HYDROGEN.to_string(), false)));
-        // The Gemini group's 5 h bucket is the tighter one and gates Hydrogen.
-        // It gates Neon too; with Argon out as well, no agy model is eligible.
+        assert_eq!(choice(&review), at(OPUS, None));
+        assert_eq!(agy(&review)[0], pair(OPUS, true));
+        assert_eq!(choice(&route("Rename the widget", &u)), at(SONNET, Some("low")));
+        assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
+        // The 3p group under 25 % as well: the chain's order stands (pass 2).
+        u.0["agy"]["windows"][3]["used"] = json!(0.9);
+        assert_eq!(choice(&route("Review the parser", &u)), at(CARBON, Some("high")));
+        assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
+        // Only the 3p group low: code writing moves to Neon at high.
+        u.0["agy"]["windows"][2]["used"] = json!(0.2);
+        assert_eq!(choice(&route("Add a widget", &u)), at(NEON, Some("high")));
+        // The Gemini group used up: its models are short, Opus takes review.
         u.0["agy"]["windows"][2]["used"] = json!(0.999);
-        let mechanical = route("Rename the widget", &u);
-        // let hydrogen = &mechanical.candidates.iter().find(|c| c.agent == "agy").unwrap();
-        // assert_eq!(hydrogen.window.as_deref(), Some("gemini-5h"));
-        // assert!(hydrogen.score.is_none());
-        // for model in [NEON, HYDROGEN] {
+        let review = route("Review the parser", &u);
+        assert_eq!(choice(&review), at(OPUS, None));
         for model in [CARBON, NEON, HYDROGEN] {
-            let c = mechanical.candidates.iter().find(|c| c.model.as_deref() == Some(model)).unwrap();
+            let c = review.candidates.iter().find(|c| c.model.as_deref() == Some(model)).unwrap();
             assert_eq!(c.window.as_deref(), Some("gemini-5h"));
             assert!(c.score.is_none());
         }
-        assert_eq!(mechanical.choice.agent, "claude");
+        // Both groups used up: no agy model is eligible.
+        u.0["agy"]["windows"][3]["used"] = json!(0.999);
+        assert_eq!(route("Review the parser", &u).choice.agent, "claude");
     }
 
     // Since 2026-11-24: agy 1.5.16 lists no Argon bucket; one Gemini group meters every Gemini model.
@@ -881,6 +904,10 @@ mod tests {
         let neon = r.candidates.iter().find(|c| c.model.as_deref() == Some(NEON)).unwrap();
         assert_eq!(neon.window.as_deref(), Some("gemini-5h"));
         assert!(neon.score.is_none());
-        assert_ne!(r.choice.agent, "agy");
+        // assert_ne!(r.choice.agent, "agy");
+        // Since 2026-12-05 review's chain goes on to Opus, on the unused 3p group.
+        assert_eq!(r.choice.model.as_deref(), Some(crate::agy::OPUS));
+        u.0["agy"]["windows"][2]["used"] = json!(0.999);
+        assert_ne!(route(&u).choice.agent, "agy");
     }
 }

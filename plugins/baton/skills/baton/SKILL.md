@@ -30,21 +30,23 @@ Every worker runs at its highest effort, with the user's own plugins and skills 
 reliability over cost): Codex the strongest model its account lists (`gpt-6-astra`, then
 `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-luna`; the free plan gets Terra) at that model's highest
 effort (Terra: `ultra`), read by `baton usage`, with the user's `~/.codex/config.toml`.
-agy picks its model by the user's priority (2026-12-01, Google AI Ultra), the same chain for every
-task, strongest first, each model where `agy models` lists it:
+agy picks its model by the user's policy (2026-12-05, Google AI Pro), a chain per task type, each
+model where `agy models` lists it, at the tier's effort if agy lists it, else the highest listed:
 
-1. **Carbon** (`gemini-4-carbon`), first since 2026-11-24.
-2. **Neon** (`gemini-4-neon`; the Ultra plan names Neon and Carbon its flagship models).
-3. **Hydrogen** (`gemini-4-hydrogen`, the light, fast model).
+| Task type | Chain |
+|---|---|
+| implement, bugfix, refactor, other (code writing) | **Claude Opus 5.5** (`claude-opus-5-5`, highest listed: `high`), Neon `high`, Carbon `high`, Hydrogen `high` |
+| review | **Carbon** (`gemini-4-carbon`) `high`, Neon `high`, Opus highest, Hydrogen `high` |
+| research | Carbon, Neon, Opus, Hydrogen, all `medium` |
+| docs, mechanical, test | **Hydrogen** (`gemini-4-hydrogen`) `low`, Neon `low`, Claude Sonnet 5.5 `low` |
 
-- Argon (`gemini-4-argon`) and Gemini 3.8 Flash left the chain on 2026-12-01: agy 1.5.21 on Ultra
-  lists neither, and Antigravity's models page offers both on Enterprise only.
-- One Gemini group meters every Gemini model (`gemini-5h` and `gemini-weekly`, since agy 1.5.16),
-  so when that group is used up all are out together; the run then names Hydrogen and agy refuses
-  it with its own quota message.
-- Each model runs at the highest effort `agy models` lists for it (Carbon `high`, Neon and
-  Hydrogen `xhigh` today). Your `--model` and `--effort` win; agy's Claude models run only when
-  `--model` names one.
+- Quota balancing: agy has two bucket groups, Gemini (`gemini-5h`, `gemini-weekly`) and Claude/GPT
+  (`3p-5h`, `3p-weekly`). The first tier whose buckets all have at least 25 % left wins; if none
+  has, the first tier with any quota; with no quota at all the run names the chain's last and agy
+  refuses it with its own message.
+- Review runs on a different model from the one that writes code (Carbon reviews well, codes less
+  well). Argon and Gemini 3.8 Flash left on 2026-12-01 (Enterprise only on Antigravity's models page).
+- Your `--model` and `--effort` win (the caller's effort is passed as given).
 
 `baton route` and `baton run agy` without `--model` apply these tiers, each model gated by the
 tightest bucket that meters it. Routing picks the worker, never a weaker model or effort. Do not

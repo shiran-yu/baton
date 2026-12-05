@@ -369,8 +369,17 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
             return Ok(6);
         }
         run.agent = choice.agent;
-        run.model = choice.model.unwrap_or_default();
-        run.effort = choice.effort;
+        // agy's model and effort come from its policy at run time (below), which checks the tier's
+        // effort against `agy models`; passing the route's model would make it an explicit --model.
+        // (`auto` starts with Codex's defaults, so both are cleared, as the route's effort replaced
+        // them before.)
+        if run.agent == "agy" {
+            run.model = String::new();
+            run.effort = None;
+        } else {
+            run.model = choice.model.unwrap_or_default();
+            run.effort = choice.effort;
+        }
     }
     if run.agent == "copilot" && run.mode != "read" {
         return Err(Error::usage("copilot runs read briefs only"));
@@ -383,9 +392,11 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
             fresh_usage(home);
             let usage = quota::Usage::cached(home);
             let (model, effort) =
-                agy::policy(&agy::tiers(&class.task_type, class.difficulty), |model| {
-                    route::agy_allowed(&usage, model, class.difficulty)
-                });
+                agy::policy(
+                    &agy::chain(&class.task_type),
+                    |model| route::agy_allowed(&usage, model, class.difficulty),
+                    |model| route::agy_balanced(&usage, model),
+                );
             (model, run.effort.or(effort))
         } else {
             agy::choose(&run.model, run.effort)
@@ -857,9 +868,11 @@ fn review(home: &Path, task: &str, by: String) -> Res<i32> {
         // Since 2026-11-18: Argon, else Neon, else Hydrogen, as for every task.
         let usage = quota::Usage::cached(home);
         let d = meta.difficulty.clamp(1, 4);
-        agy::policy(&agy::tiers("review", d), |model| {
-            route::agy_allowed(&usage, model, d)
-        })
+        agy::policy(
+            &agy::chain("review"),
+            |model| route::agy_allowed(&usage, model, d),
+            |model| route::agy_balanced(&usage, model),
+        )
     } else {
         // (codex::MODEL.into(), Some(codex::EFFORT.into()))
         let (model, effort) = quota::Usage::cached(home).codex_model();

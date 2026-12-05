@@ -5,6 +5,9 @@
 use serde_json::Value;
 use std::{fs, path::Path};
 
+/// The token budget a fully unused non-Codex window stands for (agy's buckets report fractions).
+pub const BUDGET: f64 = 6_000_000.0;
+
 #[derive(Default)]
 pub struct Usage(pub Value);
 
@@ -139,7 +142,7 @@ impl Usage {
                     continue;
                 }
             } else {
-                6_000_000.0
+                BUDGET
             };
             if has_error(&w) {
                 return Err("usage window errored or rate limited".into());

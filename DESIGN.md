@@ -133,7 +133,28 @@ No `--ephemeral`: the rollout under `~/.codex/sessions/` carries live `token_cou
   which would hide the worktree's worker agent; and outside a trusted workspace agy soft-denies even
   reads, so `baton setup` adds `read_file(<root>/)` and `write_file(<root>/)` to agy's
   `permissions.allow`. Codex worktrees stay under `$BATON_HOME/wt/`.
-- Since 2026-12-01 (user, Google AI Ultra) the chain is Carbon, Neon, Hydrogen: agy 1.5.21 lists
+- Since 2026-12-05 (user, Google AI Pro) a chain per task type (`agy::chain`), each tier with its
+  own effort, gated by the quota and balanced between agy's two bucket groups (Gemini; Claude and
+  GPT, `3p`):
+  - implement, bugfix, refactor and any unlisted type (code writing): Claude Opus 5.5
+    (`claude-opus-5-5`) at the highest effort `agy models` lists (`high` today; `xhigh` once listed),
+    then Neon `high`, Carbon `high`, Hydrogen `high`.
+  - review: Carbon `high`, Neon `high`, Opus at its highest, Hydrogen `high`, so the reviewer is a
+    different model from the one that wrote the code.
+  - research: Carbon, Neon, Opus, Hydrogen, each at `medium` (research reads huge inputs).
+  - docs, mechanical, test: Hydrogen `low`, Neon `low`, Claude Sonnet 5.5 `low`.
+  - Pass 1 takes the first tier agy lists, the quota allows and whose every metering bucket
+    (weekly and 5 h) has at least 25 % left (`agy::BALANCE`, `route::agy_balanced`); pass 2 the
+    first listed and allowed one; else the chain's last, which agy refuses itself. A tier's effort
+    is used only when agy lists it for the model, else the highest listed. `baton route` shows the
+    same order (the balanced tier first, its effort or none for "highest listed"); `baton run
+    auto` hands agy to this policy rather than to the route's model. `--model` and `--effort` win.
+  - Why (baton ledger since 2026-12-01): every agy task ran Carbon `high`; implement took 41 % of
+    Gemini spend, review 20 %, research 19 %, docs and test 10 %; the Gemini weekly bucket was at
+    about 0.6 % while the 3p group sat unused at 75 %. Carbon reviews well and codes less well.
+  - 0.1.15 called the account Google AI Ultra; agy's banner says Google AI Pro. The 2026-12-01 entry
+    below keeps its date but not that name.
+- Since 2026-12-01 (user) the chain is Carbon, Neon, Hydrogen: agy 1.5.21 lists
   neither Argon nor Gemini 3.8 Flash (Enterprise only on Antigravity's models page), so both left
   it, and with no quota for any model the run names Hydrogen and agy refuses it itself.
 - Since 2026-11-24 (user) the chain starts with Carbon (`gemini-4-carbon`, at `high`, the highest
@@ -279,9 +300,10 @@ Phases: `starting`, `working`, `verifying`, `done`, `failed`. Human-readable lin
   whatever the difficulty (user, 2026-10-29). Codex: the first of `codex::MODELS` the account's
   `model/list` offers, at its highest listed effort, cached by `baton usage` (2026-11-21; was
   `gpt-6-astra` at `xhigh`, which the free plan lacks). agy: the model
-  policy of §5 (2026-11-24): Carbon, then Argon, Neon, Hydrogen for every task, each a
-  candidate gated by its own buckets, a weaker one skipped while a stronger one is eligible, with
-  the effort found at run time. Copilot keeps its own difficulty ladder.
+  policy of §5 (2026-12-05): the task type's chain, its first tier with 25 % left in every metering
+  bucket moved to the front, each a candidate gated by its own buckets, a later one skipped while
+  an earlier one is eligible, with the tier's effort (checked against `agy models` at run time).
+  Until 2026-12-05: Carbon, then Argon, Neon, Hydrogen for every task (2026-11-24). Copilot keeps its own difficulty ladder.
 
 ## 9. Ledger
 
