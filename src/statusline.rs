@@ -91,16 +91,37 @@ fn opencode(snapshot: &usage::Snapshot) -> String {
         })
         .unwrap_or_default()
 }
+// pi: the research credit grant's balance, "¥999"; "limit" while an exhausted mark holds; hidden on error.
+fn pi(snapshot: &usage::Snapshot) -> String {
+    snapshot
+        .agents
+        .iter()
+        .find(|s| s.agent == "pi")
+        .map(|s| {
+            if s.exhausted {
+                "limit".into()
+            } else if s.error.is_some() {
+                String::new()
+            } else {
+                s.remaining.map(|r| format!("¥{}", r.floor())).unwrap_or_default()
+            }
+        })
+        .unwrap_or_default()
+}
 pub fn compact(snapshot: &usage::Snapshot) -> String {
     // [("codex", "CX"), ("agy", "AG"), ("claude", "CC")]
     // The user's worker order (2026-11-22); DS is opencode's DeepSeek.
-    [("agy", "AG"), ("opencode", "DS"), ("codex", "CX"), ("claude", "CC")]
+    // pi's research credit grant, first since 2026-12-10.
+    [("pi", "pi"), ("agy", "AG"), ("opencode", "DS"), ("codex", "CX"), ("claude", "CC")]
         .into_iter()
         .filter(|(agent, _)| crate::worker::OPENCODE_ROUTED || *agent != "opencode")
+        .filter(|(agent, _)| crate::pi::PI_ROUTED || *agent != "pi")
         .filter_map(|(agent, label)| {
             // let q = quota(snapshot, agent, true);
             let q = if agent == "opencode" {
                 opencode(snapshot)
+            } else if agent == "pi" {
+                pi(snapshot)
             } else {
                 quota(snapshot, agent, true)
             };
@@ -115,6 +136,7 @@ fn agent(row: &Value) -> Option<&str> {
         "baton:agy" | "agy" => Some("agy"),
         "baton:copilot" | "copilot" => Some("copilot"),
         "baton:opencode" | "opencode" => Some("opencode"),
+        "baton:pi" | "pi" => Some("pi"),
         _ => None,
     }
 }

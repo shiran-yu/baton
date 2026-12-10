@@ -52,7 +52,8 @@ model where `agy models` lists it, at the tier's effort if agy lists it, else th
 tightest bucket that meters it. Routing picks the worker, never a weaker model or effort. Do not
 pass `--model` or `--effort` to save quota.
 
-Worker priority (user, 2026-12-10): **agy, then Codex**, then Copilot for small read briefs.
+Worker priority (user, 2026-12-10): **pi first in competition repos** (under `~/code/comps/`),
+then **agy, then Codex**, then Copilot for small read briefs.
 Routing takes the first eligible worker in that order; score only breaks ties. When agy is used up
 and Codex is out, the lead (Claude) does the work itself: that is the user's choice, not a fallback
 to avoid.
@@ -60,6 +61,13 @@ to avoid.
 - The opencode/DeepSeek worker was retired on 2026-12-10 (user): routing, `baton usage` and the
   quota line no longer show it, and `baton run opencode` refuses. Do not use DeepSeek.
 - Codex is on the free plan without credit (2026-11), hence after agy.
+- pi (2026-12-10): the pi coding agent on `step-5` (a research credit grant via a relay configured in
+  `~/.local/share/baton/pi.json`; heavy use may get
+  it extended, so use it as much as possible). In a repo under `~/code/comps/` route **every** task
+  to `baton:pi` first, edit and read mode alike (code, reviews, analysis, judging), at every
+  difficulty, while the grant has at least ¥5 left and has not expired (`baton usage`, `pi ¥…` on
+  the quota line). The model sits behind a third-party relay: `baton run pi` refuses any repo outside
+  `~/code/comps/` and anything named qmri or FlowQmap. Never send other code to pi.
 
 ## 2. Write the brief
 

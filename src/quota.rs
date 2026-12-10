@@ -92,6 +92,29 @@ impl Usage {
                 pace: 1.0,
             });
         }
+        // pi: the research credit grant's balance in CNY and its expiry, read by `baton usage`
+        // (usage::live_pi). Unavailable below pi::MIN_LEFT or past the expiry.
+        if agent == "pi" {
+            let left = data["remaining"]
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| "invalid cached pi balance".to_string())?;
+            if left < crate::pi::MIN_LEFT {
+                return Err(format!("pi balance ¥{left:.2} below ¥{}", crate::pi::MIN_LEFT));
+            }
+            if let Some(expires) = data["quota_reset_date"].as_str() {
+                match crate::usage::utc_epoch(expires) {
+                    Ok(t) if t > crate::paths::now() => {}
+                    Ok(_) => return Err("pi grant expired".into()),
+                    Err(_) => return Err("invalid pi grant expiry".into()),
+                }
+            }
+            return Ok(Quota {
+                remaining: BUDGET,
+                window: "grant".into(),
+                pace: 1.0,
+            });
+        }
         // opencode's free DeepSeek has no published limit: only an exhausted mark (an error above) stops it.
         if agent == "opencode" {
             return Ok(Quota {
@@ -244,6 +267,19 @@ mod tests {
         let old = Usage(json!({"fetched_at": 1, "agents": [{"agent": "codex", "windows": []}]}));
         assert_eq!(old.codex_model(), (crate::codex::MODEL.into(), crate::codex::EFFORT.into()));
         assert_eq!(Usage(Value::Null).codex_model().0, crate::codex::MODEL);
+    }
+    #[test]
+    fn pi_needs_balance_above_the_floor_and_an_unexpired_grant() {
+        let src = |left: f64, expires: &str| {
+            Usage(json!({"agents": [{"agent": "pi", "remaining": left, "quota_reset_date": expires}]}))
+        };
+        assert_eq!(src(999.0, "2099-01-01T00:00:00Z").quota("pi", "").unwrap().window, "grant");
+        assert!(src(5.5, "2099-01-01T00:00:00Z").quota("pi", "").is_ok());
+        assert!(src(4.9, "2099-01-01T00:00:00Z").quota("pi", "").is_err());
+        assert!(src(999.0, "2020-01-01T00:00:00Z").quota("pi", "").is_err());
+        let out = Usage(json!({"agents": [{"agent": "pi", "error": "402 insufficient balance", "exhausted": true}]}));
+        assert!(out.quota("pi", "").is_err());
+        assert!(Usage(Value::Null).quota("pi", "").is_err());
     }
     #[test]
     fn opencode_is_unmetered_until_marked_exhausted() {

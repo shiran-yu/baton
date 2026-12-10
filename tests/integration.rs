@@ -1331,6 +1331,117 @@ echo '{"type":"step_finish","sessionID":"ses_1","part":{"tokens":{"input":100,"o
 }
 
 #[test]
+fn pi_runs_step5_under_keyfob_resumes_its_session_guards_paths_and_marks_a_limit() {
+    let f = Fixture::new();
+    let fake = f.dir.join("fake-pi");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$TMPDIR/../pi-argv"
+cat > "$TMPDIR/../pi-prompt"
+if grep -q LIMIT-ME "$TMPDIR/../pi-prompt"; then
+  echo '{"type":"session","id":"t-limit"}'
+  echo '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"402 {\"msg\":\"insufficient balance\"}","usage":{"input":0,"output":0}}}'
+  exit 0
+fi
+echo 'Warning: No models match pattern "nebius/x"' >&2
+mkdir -p src && echo done >> src/output.txt
+echo '{"type":"session","id":"pi-task"}'
+echo '{"type":"tool_execution_start","toolName":"write","args":{"path":"src/output.txt"}}'
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Wrote it. {\"status\":\"done\",\"notes\":\"wrote src/output.txt\",\"questions\":[]}"}],"stopReason":"stop","usage":{"input":100,"output":25,"cacheRead":300,"cacheWrite":0}}}'
+echo '{"type":"agent_settled","aborted":false}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let keyfob = f.dir.join("fake-keyfob");
+    fs::write(
+        &keyfob,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TMPDIR/../keyfob-argv\"\nwhile [ \"$1\" != -- ]; do shift; done; shift; exec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&keyfob, fs::Permissions::from_mode(0o755)).unwrap();
+    let agent = f.dir.join("user-home/.pi/agent");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        agent.join("models.json"),
+        r#"{"providers":{"nebius":{"apiKey":"$NEBIUS","models":[]},"relay":{"api":"openai-completions","apiKey":"$RELAY_API_KEY","models":[{"id":"step-5"}]}}}"#,
+    )
+    .unwrap();
+    // The local relay config (outside the repository in real use).
+    fs::create_dir_all(&f.home).unwrap();
+    fs::write(
+        f.home.join("pi.json"),
+        r#"{"provider":"relay","model":"relay/step-5","secret":"relay-api-key","cost_cache":"~/.cache/relay-cost.json"}"#,
+    )
+    .unwrap();
+    let pi = |dir: &Path, anywhere: bool, args: &[&str]| {
+        let mut c = f.command();
+        c.current_dir(dir)
+            .env("BATON_PI", &fake)
+            .env("BATON_KEYFOB", &keyfob)
+            .env("BATON_PI_NO_NS", "1");
+        if anywhere {
+            c.env("BATON_PI_ANYWHERE", "1");
+        }
+        c.args(args).output().unwrap()
+    };
+    let brief = f.brief("pi-task", "Write one file", "test -f src/output.txt");
+    let b = brief.to_str().unwrap();
+    // Outside ~/code/comps pi refuses before any task state exists.
+    let out = pi(&f.repo, false, &["run", "pi", "--task", "pi-out", "--json", "--brief", b]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("runs only on competition repos"));
+    assert!(!f.home.join("tasks/pi-out").exists());
+    // qmri/FlowQmap is refused even with the override.
+    let flow = f.dir.join("FlowQmap-repo");
+    fs::create_dir(&flow).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&flow).status().unwrap().success());
+    let out = pi(&flow, true, &["run", "pi", "--task", "pi-flow", "--json", "--brief", b]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("qmri/FlowQmap"));
+    // Without the local relay config pi is unavailable.
+    fs::rename(f.home.join("pi.json"), f.home.join("pi.json.off")).unwrap();
+    let out = pi(&f.repo, true, &["run", "pi", "--task", "pi-noconf", "--json", "--brief", b]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pi is not configured"));
+    assert!(!f.home.join("tasks/pi-noconf").exists());
+    fs::rename(f.home.join("pi.json.off"), f.home.join("pi.json")).unwrap();
+    // The run: step-5 at high, under keyfob, with a session named after the task.
+    let out = pi(&f.repo, true, &["run", "pi", "--task", "pi-task", "--json", "--brief", b]);
+    code(&out, 0);
+    let result = json(&out);
+    assert_eq!((result["model"].as_str(), result["effort"].as_str()), (Some("relay/step-5"), Some("max")));
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["notes"], "wrote src/output.txt");
+    assert_eq!(result["tokens"], serde_json::json!({"input": 400, "cached": 300, "output": 25}));
+    let task = f.home.join("tasks/pi-task");
+    assert!(fs::read_to_string(task.join("keyfob-argv")).unwrap().starts_with(&format!("run\nrelay-api-key\n--\n{}\n--agent-dir\n", fake.display())));
+    let argv = fs::read_to_string(task.join("pi-argv")).unwrap();
+    for part in ["--model\nrelay/step-5\n", "--thinking\nmax\n", "--mode\njson\n-na\n", "--session-id\npi-task\n"] {
+        assert!(argv.contains(part), "{part}: {argv}");
+    }
+    assert!(argv.contains(&format!("--session-dir\n{}\n", task.join("pi-sessions").display())));
+    // pi's config copy keeps only the configured provider.
+    let models = fs::read_to_string(task.join("pi-agent/models.json")).unwrap();
+    assert!(models.contains("relay") && !models.contains("nebius"));
+    assert!(fs::read_to_string(task.join("pi-prompt")).unwrap().contains("ONE JSON object"));
+    assert_eq!(f.read("pi-task", "meta.json")["thread_id"], "pi-task");
+    // A fix round reopens the same session.
+    let notes = f.dir.join("fix.md");
+    fs::write(&notes, "Append a line.").unwrap();
+    code(&pi(&f.repo, true, &["fix", "pi-task", "--notes", notes.to_str().unwrap()]), 0);
+    assert!(fs::read_to_string(task.join("pi-argv")).unwrap().contains("--session-id\npi-task\n"));
+    // An insufficient balance fails with code 4 and marks pi exhausted.
+    let brief = f.brief("pi-limit", "Write one file LIMIT-ME", "test -f src/output.txt");
+    let out = pi(&f.repo, true, &["run", "pi", "--task", "pi-limit", "--json", "--brief", brief.to_str().unwrap()]);
+    code(&out, 4);
+    let usage: Value = serde_json::from_slice(&fs::read(f.home.join("usage.json")).unwrap()).unwrap();
+    let source = usage["agents"].as_array().unwrap().iter().find(|s| s["agent"] == "pi").unwrap().clone();
+    assert_eq!(source["exhausted"], true);
+}
+
+#[test]
 fn risky_no_acceptance_and_d4_auto_return_to_lead_without_task_state() {
     let f = Fixture::new();
     for (id, goal, command) in [("risk", "Read secrets", "true"), ("none", "Build it", "")] {

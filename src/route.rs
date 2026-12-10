@@ -249,18 +249,29 @@ pub fn agy_balanced(usage: &Usage, model: &str) -> bool {
 
 /// The user's worker order (2026-11-22): agy, then opencode (free DeepSeek), then Codex (free
 /// plan, no credit), then Copilot (premium requests).
+/// pi (step-5 on the research credit relay, competition repos only) comes first since 2026-12-10 (user: use the grant
+/// as much as possible, in edit and read mode, at every difficulty).
 pub fn priority(agent: &str) -> u8 {
     match agent {
-        "agy" => 0,
-        "opencode" => 1,
-        "codex" => 2,
-        "copilot" => 3,
-        _ => 4,
+        "pi" => 0,
+        "agy" => 1,
+        "opencode" => 2,
+        "codex" => 3,
+        "copilot" => 4,
+        _ => 5,
     }
 }
 
 /// Prompt-hook advice from cached quota: the first worker eligible for a default D2 task.
 pub fn hint(usage: &Usage) -> String {
+    hint_in(usage, crate::pi::PI_ROUTED && crate::pi::here())
+}
+
+/// `pi_here`: the current repository may go to pi (pi::guard).
+pub fn hint_in(usage: &Usage, pi_here: bool) -> String {
+    if pi_here && usage.quota("pi", "").is_ok() {
+        return "baton:pi first".into();
+    }
     // for agent in ["codex", "agy", "copilot"] {
     for agent in ["agy", "opencode", "codex", "copilot"] {
         if agent == "opencode" && !crate::worker::OPENCODE_ROUTED {
@@ -303,8 +314,14 @@ pub fn recommend(
     // now: u64,
     _now: u64, // only agy's Claude cutoff read it (commented out 2026-11-12)
     mode: &str,
+    // The brief's repository may go to pi (pi::guard); pi then leads in both modes.
+    pi_here: bool,
 ) -> Routing {
-    if let Some(reason) = hard_rule(class, brief) {
+    let hard = hard_rule(class, brief);
+    // pi takes D4 and command-less briefs too (user 2026-12-10: reviews, analysis, judging at
+    // every difficulty); a risky brief always stays with the lead.
+    let pi_open = pi_here && crate::pi::PI_ROUTED && !class.risky;
+    if let Some(reason) = hard.filter(|_| !pi_open) {
         let choice = lead(reason);
         return Routing {
             candidates: vec![choice.clone()],
@@ -327,7 +344,14 @@ pub fn recommend(
     // let mut models = vec![("codex", crate::codex::MODEL)];
     // Codex: the strongest model the account lists, at its highest effort (2026-11-21).
     let (codex_model, codex_effort) = usage.codex_model();
-    let mut models = vec![("codex", codex_model.as_str())];
+    let pi_model = crate::pi::model();
+    let mut models = Vec::new();
+    if pi_open {
+        models.push(("pi", pi_model.as_str()));
+    }
+    if hard.is_none() {
+        models.push(("codex", codex_model.as_str()));
+    }
     // for model in crate::agy::tiers(&class.task_type, d) {
     //     models.push(("agy", model));
     // }
@@ -338,15 +362,15 @@ pub fn recommend(
         |model| agy_allowed(usage, model, d),
         |model| agy_balanced(usage, model),
     );
-    for t in &agy_chain {
+    for t in agy_chain.iter().filter(|_| hard.is_none()) {
         models.push(("agy", t.model));
     }
     // opencode's free DeepSeek at max (user 2026-11-22); priority() puts it between agy and codex.
     // Retired 2026-12-10 (user): no DeepSeek; Claude, the lead, takes over when agy runs out.
-    if crate::worker::OPENCODE_ROUTED {
+    if crate::worker::OPENCODE_ROUTED && hard.is_none() {
         models.push(("opencode", crate::worker::OPENCODE_ALIAS));
     }
-    if mode == "read" && d <= 2 {
+    if mode == "read" && d <= 2 && hard.is_none() {
         // models.push(("copilot", "auto", false));
         models.push(("copilot", "auto"));
     }
@@ -376,6 +400,7 @@ pub fn recommend(
             // "codex" => Some(crate::codex::EFFORT.into()),
             "codex" => Some(codex_effort.clone()),
             "opencode" => Some(crate::worker::OPENCODE_EFFORT.into()),
+            "pi" => Some(crate::pi::EFFORT.into()),
             "copilot" => Some(["low", "medium", "high", "xhigh"][(d - 1) as usize].into()),
             _ => None,
         };
@@ -463,7 +488,9 @@ pub fn recommend(
         .filter(|c| c.score.is_some())
         .cloned()
         .collect();
-    let fallback = lead(if eligible.is_empty() {
+    let fallback = lead(if let Some(reason) = hard {
+        reason
+    } else if eligible.is_empty() {
         "no eligible workers; keep with the lead"
     } else {
         "lead fallback"
@@ -526,6 +553,7 @@ mod tests {
             u,
             THIRD_PARTY_CUTOFF,
             "edit",
+            false,
         )
     }
     #[test]
@@ -661,6 +689,7 @@ mod tests {
             &usage(),
             THIRD_PARTY_CUTOFF,
             "edit",
+            false,
         );
         let codex = r.candidates.iter().find(|c| c.agent == "codex").unwrap();
         assert_eq!(codex.cost, Some(240.0));
@@ -723,6 +752,50 @@ mod tests {
         assert_ne!(r.choice.agent, "opencode");
         assert_ne!(hint(&u), "baton:opencode first");
     }
+    fn with_pi(left: f64) -> Usage {
+        let mut u = usage();
+        u.0["pi"] = json!({"agent": "pi", "remaining": left, "quota_reset_date": "2099-01-01T00:00:00Z"});
+        u
+    }
+    #[test]
+    fn pi_leads_in_competition_repos_in_both_modes_at_every_difficulty() {
+        let b = brief("Build it", "src/main.rs", "true");
+        for mode in ["edit", "read"] {
+            for d in 1..=4 {
+                let class = classify(&b, None, Some(d)).unwrap();
+                let r = recommend(&class, &b, &[], &with_pi(999.0), THIRD_PARTY_CUTOFF, mode, true);
+                assert_eq!(r.choice.agent, "pi", "{mode} D{d}");
+                assert_eq!(r.choice.model, Some(crate::pi::model()));
+                assert_eq!(r.choice.effort.as_deref(), Some("max"));
+                // Outside ~/code/comps pi is never a candidate.
+                let r = recommend(&class, &b, &[], &with_pi(999.0), THIRD_PARTY_CUTOFF, mode, false);
+                assert!(r.candidates.iter().all(|c| c.agent != "pi"), "{mode} D{d}");
+            }
+        }
+        // A brief with no acceptance commands (a review, an analysis) goes to pi too.
+        let none = brief("Review the model", "src/main.rs", "");
+        let class = classify(&none, None, None).unwrap();
+        let r = recommend(&class, &none, &[], &with_pi(999.0), THIRD_PARTY_CUTOFF, "read", true);
+        assert_eq!(r.choice.agent, "pi");
+        // The other workers keep the hard rule: without pi it stays with the lead.
+        let r = recommend(&class, &none, &[], &with_pi(1.0), THIRD_PARTY_CUTOFF, "read", true);
+        assert_eq!(r.choice.agent, "claude");
+        assert_eq!(r.choice.reason, "no acceptance commands; keep with the lead");
+        // A risky brief never goes to pi.
+        let risky = brief("Rotate the secret", "src/main.rs", "true");
+        let class = classify(&risky, None, None).unwrap();
+        let r = recommend(&class, &risky, &[], &with_pi(999.0), THIRD_PARTY_CUTOFF, "edit", true);
+        assert_eq!(r.choice.agent, "claude");
+        // Below ¥5, or with no cached balance, agy leads as before.
+        let class = classify(&b, None, None).unwrap();
+        for u in [with_pi(4.0), usage()] {
+            let r = recommend(&class, &b, &[], &u, THIRD_PARTY_CUTOFF, "edit", true);
+            assert_eq!(r.choice.agent, "agy");
+        }
+        assert_eq!(hint_in(&with_pi(999.0), true), "baton:pi first");
+        assert_eq!(hint_in(&with_pi(999.0), false), "baton:agy first");
+        assert_eq!(hint_in(&with_pi(4.0), true), "baton:agy first");
+    }
     #[test]
     fn hard_rules_win_even_with_overrides() {
         for b in [
@@ -731,7 +804,7 @@ mod tests {
         ] {
             let class = classify(&b, Some("docs"), Some(1)).unwrap();
             assert_eq!(
-                recommend(&class, &b, &[], &usage(), THIRD_PARTY_CUTOFF, "edit")
+                recommend(&class, &b, &[], &usage(), THIRD_PARTY_CUTOFF, "edit", false)
                     .choice
                     .agent,
                 "claude"
@@ -740,7 +813,7 @@ mod tests {
         let b = brief("Build it", "src/main.rs", "true");
         let class = classify(&b, None, Some(4)).unwrap();
         assert_eq!(
-            recommend(&class, &b, &[], &usage(), THIRD_PARTY_CUTOFF, "edit")
+            recommend(&class, &b, &[], &usage(), THIRD_PARTY_CUTOFF, "edit", false)
                 .choice
                 .agent,
             "claude"
@@ -832,7 +905,7 @@ mod tests {
         ]);
         let route = |goal: &str, u: &Usage| {
             let b = brief(goal, "src/main.rs", "true");
-            recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read")
+            recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read", false)
         };
         let agy = |r: &Routing| -> Vec<(String, bool)> {
             r.candidates
@@ -893,7 +966,7 @@ mod tests {
             json!({"id":"3p-weekly","used":0.0}),
         ]);
         let b = brief("Review the parser", "src/main.rs", "true");
-        let route = |u: &Usage| recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read");
+        let route = |u: &Usage| recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read", false);
         assert_eq!(route(&u).choice.model.as_deref(), Some(CARBON));
         // The group used up: Neon is out with Carbon, gated by the same 5 h bucket, and agy is not chosen.
         u.0["agy"]["windows"][1]["used"] = json!(0.999);

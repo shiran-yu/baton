@@ -225,8 +225,8 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             // if !["codex", "agy", "copilot", "auto"].contains(&agent.as_str()) {
             //     return Err(Error::usage("worker must be codex, agy, copilot or auto"));
             // }
-            if !["codex", "agy", "opencode", "copilot", "auto"].contains(&agent.as_str()) {
-                return Err(Error::usage("worker must be agy, codex, copilot or auto"));
+            if !["codex", "agy", "opencode", "pi", "copilot", "auto"].contains(&agent.as_str()) {
+                return Err(Error::usage("worker must be pi, agy, codex, copilot or auto"));
             }
             if agent == "opencode"
                 && !crate::worker::OPENCODE_ROUTED
@@ -248,6 +248,8 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                     crate::worker::OPENCODE_ALIAS.into(),
                     Some(crate::worker::OPENCODE_EFFORT.into()),
                 ),
+                // step-5 (the local relay config's model) at max thinking (user 2026-12-10); --effort is pi's --thinking.
+                "pi" => (crate::pi::model(), Some(crate::pi::EFFORT.into())),
                 _ => (
                     crate::codex::MODEL.into(),
                     Some(crate::codex::EFFORT.into()),

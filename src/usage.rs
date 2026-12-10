@@ -456,7 +456,7 @@ pub fn agy_label(w: &Window) -> String {
     }
 }
 // Gregorian civil date conversion; accepts RFC 3339 UTC with optional fractional seconds.
-fn utc_epoch(s: &str) -> Res<u64> {
+pub(crate) fn utc_epoch(s: &str) -> Res<u64> {
     let b = s.as_bytes();
     if b.len() < 20
         || b[4] != b'-'
@@ -603,6 +603,72 @@ fn live_opencode() -> Res<Source> {
     })
 }
 
+/// pi's research credit grant, all names from the local relay config (pi::Config): the balance
+/// cache (total, used, left in CNY, fetched_at), refreshed through
+/// `keyfob run <secret> -- <cost_refresh...>` when older than half an hour, and the expiry file.
+fn live_pi() -> Res<Source> {
+    let home = user_home();
+    let config = crate::pi::config()?;
+    let cost = crate::pi::Config::path(&config.cost_cache);
+    let age = |v: &Value| {
+        v["fetched_at"]
+            .as_str()
+            .and_then(|t| utc_epoch(t).ok())
+            .map(|t| paths::now().saturating_sub(t))
+    };
+    let previous: Option<Value> = paths::read_json(&cost).ok();
+    if !config.cost_refresh.is_empty()
+        && std::env::var_os("BATON_NO_PI_REFRESH").is_none()
+        && previous.as_ref().and_then(age).is_none_or(|a| a > 1800)
+    {
+        let keyfob = home.join(".local/bin/keyfob");
+        let keyfob = if keyfob.exists() { keyfob.into_os_string() } else { "keyfob".into() };
+        let _ = process::capture(
+            Command::new(keyfob)
+                .args(["run", config.secret.as_str(), "--"])
+                .args(config.cost_refresh.iter().map(|a| crate::pi::Config::path(a))),
+            Duration::from_secs(30),
+        );
+    }
+    let data: Value = paths::read_json(&cost)
+        .map_err(|_| Error::new(1, format!("no pi cost data ({})", cost.display())))?;
+    if let Some(e) = data["error"].as_str().filter(|e| !e.is_empty()) {
+        return Err(Error::new(1, format!("pi cost read failed: {e}")));
+    }
+    let left = number(&data["left"])?;
+    let conf: Value = config
+        .expiry
+        .as_deref()
+        .and_then(|p| paths::read_json(&crate::pi::Config::path(p)).ok())
+        .unwrap_or(Value::Null);
+    let expires = conf["expires_at"]
+        .as_str()
+        .or(data["expires_at"].as_str())
+        .map(String::from);
+    if let Some(t) = expires.as_deref() {
+        if utc_epoch(t).map_or(true, |t| t <= paths::now()) {
+            return Err(Error::new(1, format!("pi grant expired ({t})")));
+        }
+    }
+    if left < crate::pi::MIN_LEFT {
+        return Err(Error::new(
+            1,
+            format!("pi balance ¥{left:.2} below ¥{}", crate::pi::MIN_LEFT),
+        ));
+    }
+    Ok(Source {
+        agent: "pi".into(),
+        plan_type: Some("grant".into()),
+        entitlement: data["total"].as_f64(),
+        remaining: Some(left),
+        quota_reset_date: expires,
+        fetched_at: data["fetched_at"].as_str().and_then(|t| utc_epoch(t).ok()),
+        model: Some(config.model),
+        effort: Some(crate::pi::EFFORT.into()),
+        ..Source::default()
+    })
+}
+
 pub fn mark_exhausted(home: &Path, agent: &str, message: &str) -> Res<()> {
     let path = home.join("usage.json");
     let mut cache: Value = paths::read_json(&path)
@@ -639,7 +705,7 @@ pub fn mark_exhausted(home: &Path, agent: &str, message: &str) -> Res<()> {
     source["error"] = json!(message);
     source["exhausted"] = json!(true);
     // When the mark was set: opencode's lapses after OPENCODE_COOLDOWN.
-    if agent == "opencode" {
+    if agent == "opencode" || agent == "pi" {
         source["fetched_at"] = json!(paths::now());
     }
     fs::create_dir_all(home)?;
@@ -652,9 +718,10 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
             if paths::now().saturating_sub(snapshot.fetched_at) < 300 {
                 // if snapshot.agents.iter().any(|a| a.agent == "copilot") {
                 // A cache from before opencode joined is read again.
-                if ["copilot", "opencode"]
+                if ["copilot", "opencode", "pi"]
                     .iter()
                     .filter(|agent| crate::worker::OPENCODE_ROUTED || **agent != "opencode")
+                    .filter(|agent| crate::pi::PI_ROUTED || **agent != "pi")
                     .all(|agent| snapshot.agents.iter().any(|a| a.agent == *agent))
                 {
                     return Ok(snapshot);
@@ -664,7 +731,8 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
     }
     type Reader = fn() -> Res<Source>;
     // let sources: [(&str, Reader); 4] = [
-    let sources: [(&str, Reader); 5] = [
+    let sources: [(&str, Reader); 6] = [
+        ("pi", live_pi),
         ("codex", || {
             live_codex().or_else(|live| {
                 fallback_codex().map_err(|stale| {
@@ -691,6 +759,7 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
     let handles: Vec<_> = sources
         .into_iter()
         .filter(|(agent, _)| crate::worker::OPENCODE_ROUTED || *agent != "opencode")
+        .filter(|(agent, _)| crate::pi::PI_ROUTED || *agent != "pi")
         .map(|(agent, f)| (agent, std::thread::spawn(f)))
         .collect();
     let mut agents: Vec<Source> = handles
@@ -717,7 +786,8 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
             }
             let source = previous.source(&current.agent);
             // opencode has no usage read to clear its mark: the mark lapses after an hour.
-            if current.agent == "opencode"
+            // pi's mark lapses the same way; a balance read below the floor keeps it out meanwhile.
+            if ["opencode", "pi"].contains(&current.agent.as_str())
                 && paths::now().saturating_sub(source["fetched_at"].as_u64().unwrap_or(0))
                     >= OPENCODE_COOLDOWN
             {
@@ -800,6 +870,14 @@ pub fn table(snapshot: &Snapshot) -> String {
         }
         if s.agent == "opencode" {
             out.push_str("  deepseek at max, unmetered");
+        }
+        if s.agent == "pi" {
+            out.push_str(&format!(
+                "  step-5 ¥{:.2} of ¥{:.0} left (expires {})",
+                s.remaining.unwrap_or(0.0),
+                s.entitlement.unwrap_or(0.0),
+                s.quota_reset_date.as_deref().unwrap_or("unknown")
+            ));
         }
         if s.agent == "codex" {
             out.push_str(&format!(

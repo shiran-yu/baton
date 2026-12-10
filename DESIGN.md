@@ -26,7 +26,7 @@ reads a few hundred tokens per delegated task, never a worker's transcript.
 ## 2. Commands
 
 ```
-baton run <codex|agy|copilot|auto> --brief FILE [--mode edit|read] [--effort low|medium|high|xhigh]
+baton run <pi|codex|agy|copilot|auto> --brief FILE [--mode edit|read] [--effort low|medium|high|xhigh]
           [--model SLUG] [--task ID] [--base REF] [--timeout SECS] [--no-worktree] [--json]
           [--auto-fix N] [--detach]
 baton wait <task> [--max SECS]         block until the task ends or SECS pass; prints the result
@@ -368,3 +368,22 @@ the existing five-minute cache and source error handling. Runs refuse below a de
 `baton route --mode read` may add Copilot for difficulty 1–2 only, strictly above that floor;
 default edit routing retains its candidates and scores. Copilot's routing cost is one premium
 request rather than an estimated token count. `baton doctor` includes installation and version.
+
+## pi worker (0.1.19)
+
+`baton run pi` drives the pi coding agent (`pi --mode json`) on `step-5`, paid from a research
+credit grant served through a third-party relay. Because the relay sees everything the model reads,
+pi runs only on repositories under `~/code/comps/` (`pi::guard`, checked at `run` and again on every
+turn; `BATON_PI_ANYWHERE=1` lifts this for tests only) and never on a path naming qmri or FlowQmap.
+Every deployment-specific name lives outside the repository in `<baton home>/pi.json`
+(`~/.local/share/baton/pi.json`, `pi::Config`): `provider` (the entry in `~/.pi/agent/models.json`),
+`model` (e.g. `relay/step-5`), `secret` (the keyfob secret), `cost_cache` (a JSON file with total,
+used, left in CNY, fetched_at), optional `cost_refresh` (argv run under keyfob when the cache is
+older than 30 min) and optional `expiry` (a JSON file with expires_at). Without that file pi is
+unavailable: `baton run pi` refuses and usage leaves it out. The key reaches pi only through
+`keyfob run <secret> --`, inside a user+mount namespace with $HOME read-only, the worktree writable
+in edit mode, and the task folder (pi's config copy with only the configured provider, its sessions,
+TMPDIR) and `~/.npm` writable. The prompt goes through stdin; the session id is the task id, so
+`baton fix` resumes it. Below ¥5 or past expiry pi is unavailable. 402/429/balance/quota
+errors mark it exhausted. In a competition repo routing puts pi first in both modes at every
+difficulty (only risky briefs stay with the lead).

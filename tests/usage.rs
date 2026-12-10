@@ -166,10 +166,32 @@ fn now() -> u64 {
 #[test]
 fn fixtures_exchange_normalization_cache_and_refresh() {
     let f = Fixture::new();
+    // pi (2026-12-10): the relay grant's cached balance and its expiry, named by the local config.
+    fs::write(
+        f.dir.join("state/pi.json"),
+        r#"{"provider": "relay", "model": "relay/step-5", "secret": "relay-api-key", "cost_cache": "~/.cache/relay-cost.json", "expiry": "~/.pi/agent/relay.json"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(f.dir.join(".cache")).unwrap();
+    fs::create_dir_all(f.dir.join(".pi/agent")).unwrap();
+    fs::write(
+        f.dir.join(".cache/relay-cost.json"),
+        r#"{"total": 1000.0, "used": 10.4, "left": 989.6, "currency": "CNY", "fetched_at": "2026-12-10T17:49:51+00:00"}"#,
+    )
+    .unwrap();
+    fs::write(f.dir.join(".pi/agent/relay.json"), r#"{"expires_at": "2099-12-17T16:18:00Z"}"#).unwrap();
     let first = f.usage(false);
     // assert_eq!(first["agents"].as_array().unwrap().len(), 4);
     // opencode joined 2026-11-22 and was retired 2026-12-10 (user): usage no longer reads it.
-    assert_eq!(first["agents"].as_array().unwrap().len(), 4);
+    // pi joined 2026-12-10.
+    assert_eq!(first["agents"].as_array().unwrap().len(), 5);
+    let st = source(&first, "pi");
+    assert_eq!(st["remaining"], 989.6);
+    assert_eq!(st["entitlement"], 1000.0);
+    assert_eq!(st["quota_reset_date"], "2099-12-17T16:18:00Z");
+    assert_eq!(st["model"], "relay/step-5");
+    let line = String::from_utf8(f.call(&["statusline", "line"]).stdout).unwrap();
+    assert!(line.starts_with("pi ¥989 · AG "), "{line}");
     assert!(first["agents"].as_array().unwrap().iter().all(|s| s["agent"] != "opencode"));
     let cx = source(&first, "codex");
     assert_eq!(cx["plan_type"], "plus");
@@ -195,7 +217,8 @@ fn fixtures_exchange_normalization_cache_and_refresh() {
     assert_eq!(cc["windows"][1]["window"], "7d");
     // for s in first["agents"].as_array().unwrap() {
     // opencode (not installed here, no windows) is checked above.
-    for s in first["agents"].as_array().unwrap().iter().filter(|s| s["agent"] != "opencode") {
+    // pi has a balance, no windows (checked above).
+    for s in first["agents"].as_array().unwrap().iter().filter(|s| s["agent"] != "opencode" && s["agent"] != "pi") {
         assert!(s["error"].is_null(), "{s}");
         for w in s["windows"].as_array().unwrap() {
             let elapsed = (1.0
@@ -368,6 +391,7 @@ fn statusline_cache_only_and_malformed_cache() {
         // agy: Argon and the Gemini group, fractions left; the 3p group is left out.
         // "CX 5h 7% wk 3% · AG wk 53% · CC 5h 36% 7d 7%\n"
         // The worker order since 2026-11-22; opencode is not installed here, so DS is hidden.
+        // pi has no cost data here, so it is hidden.
         "AG wk 53% · CX 5h 7% wk 3% · CC 5h 36% 7d 7%\n"
     );
     assert_eq!(
