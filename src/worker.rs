@@ -69,6 +69,11 @@ pub fn failed(notes: impl Into<String>) -> Report {
 }
 
 /// opencode on DeepSeek v4.1 Flash, free tier: shown as "deepseek", always at max (user 2026-11-22).
+/// Whether routing, usage, the statusline and default sync use opencode. The user retired the
+/// DeepSeek worker on 2026-12-10 (Claude takes over when agy runs out); opencode stays installed
+/// only as the route other projects use for their own models. `baton run opencode` then needs
+/// BATON_ALLOW_OPENCODE=1 (tests).
+pub const OPENCODE_ROUTED: bool = false;
 pub const OPENCODE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
 pub const OPENCODE_ALIAS: &str = "deepseek";
 pub const OPENCODE_EFFORT: &str = "max";

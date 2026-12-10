@@ -110,7 +110,7 @@ implemented by Codex in its own worktree, verified by baton and reviewed before 
 | `baton sync` (Claude Code plugins into Codex and agy, with hook conversion) | done; trading plugins stay out of agy until their guards are proven there; an older Codex copy is replaced; my-status-bar is excluded |
 | Automatic sync: each session start (`doctor --quick`) runs `baton sync` in the background when Claude Code's plugin list changed (log `$BATON_HOME/sync.log`; `BATON_NO_AUTO_SYNC=1` turns it off) | done |
 | `baton sync --to opencode` (a default host where opencode is installed): skills staged as for agy into `$BATON_HOME/opencode-plugins/`, linked into `~/.config/opencode/skills/`, then `opencode reload`; hooks, agents and MCP servers are not converted, so trading plugins stay out | done |
-| opencode worker: DeepSeek v4.1 Flash (free) at `max`, shown as `deepseek`; read-only `$HOME` namespace; priority agy, opencode, Codex | done |
+| opencode worker: DeepSeek v4.1 Flash (free) at `max`; retired 2026-12-10 (`OPENCODE_ROUTED = false`: not routed, read, shown or synced by default; `baton run opencode` refuses) | retired |
 | agy chain Carbon (`gemini-4-carbon` at `high`), Neon, Hydrogen (Google AI Pro, agy 1.5.21: Argon and Flash are Enterprise-only and left the chain) | done; replaced 2026-12-05 |
 | agy chain per task type (0.1.16): code writing on Claude Opus 5.5, review and research on Carbon, docs/mechanical/test on Hydrogen low; a tier whose buckets are under 25 % yields to the other group (Gemini vs 3p) | done |
 | `baton setup` and release binaries for macOS and Linux (x86_64, arm64) | done; first tagged release pending |

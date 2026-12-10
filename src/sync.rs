@@ -26,7 +26,7 @@ impl Default for Options {
             hosts.push("copilot".into());
         }
         // So is opencode (user 2026-11-22: plugin updates reach every CLI).
-        if crate::setup::installed("opencode") {
+        if crate::worker::OPENCODE_ROUTED && crate::setup::installed("opencode") {
             hosts.push("opencode".into());
         }
         Self {

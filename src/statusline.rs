@@ -96,6 +96,7 @@ pub fn compact(snapshot: &usage::Snapshot) -> String {
     // The user's worker order (2026-11-22); DS is opencode's DeepSeek.
     [("agy", "AG"), ("opencode", "DS"), ("codex", "CX"), ("claude", "CC")]
         .into_iter()
+        .filter(|(agent, _)| crate::worker::OPENCODE_ROUTED || *agent != "opencode")
         .filter_map(|(agent, label)| {
             // let q = quota(snapshot, agent, true);
             let q = if agent == "opencode" {

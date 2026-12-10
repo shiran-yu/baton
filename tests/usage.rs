@@ -168,9 +168,9 @@ fn fixtures_exchange_normalization_cache_and_refresh() {
     let f = Fixture::new();
     let first = f.usage(false);
     // assert_eq!(first["agents"].as_array().unwrap().len(), 4);
-    // opencode joined 2026-11-22; not installed here, so its source holds an error.
-    assert_eq!(first["agents"].as_array().unwrap().len(), 5);
-    assert_eq!(source(&first, "opencode")["error"], "opencode not installed");
+    // opencode joined 2026-11-22 and was retired 2026-12-10 (user): usage no longer reads it.
+    assert_eq!(first["agents"].as_array().unwrap().len(), 4);
+    assert!(first["agents"].as_array().unwrap().iter().all(|s| s["agent"] != "opencode"));
     let cx = source(&first, "codex");
     assert_eq!(cx["plan_type"], "plus");
     assert_eq!(cx["ordinary_usage_allowed"], true);

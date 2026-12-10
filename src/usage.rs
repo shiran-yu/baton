@@ -654,6 +654,7 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
                 // A cache from before opencode joined is read again.
                 if ["copilot", "opencode"]
                     .iter()
+                    .filter(|agent| crate::worker::OPENCODE_ROUTED || **agent != "opencode")
                     .all(|agent| snapshot.agents.iter().any(|a| a.agent == *agent))
                 {
                     return Ok(snapshot);
@@ -689,6 +690,7 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
     ];
     let handles: Vec<_> = sources
         .into_iter()
+        .filter(|(agent, _)| crate::worker::OPENCODE_ROUTED || *agent != "opencode")
         .map(|(agent, f)| (agent, std::thread::spawn(f)))
         .collect();
     let mut agents: Vec<Source> = handles

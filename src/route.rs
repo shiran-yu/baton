@@ -263,6 +263,9 @@ pub fn priority(agent: &str) -> u8 {
 pub fn hint(usage: &Usage) -> String {
     // for agent in ["codex", "agy", "copilot"] {
     for agent in ["agy", "opencode", "codex", "copilot"] {
+        if agent == "opencode" && !crate::worker::OPENCODE_ROUTED {
+            continue;
+        }
         // let quota = usage.quota(agent, false);
         // agy is eligible when any model of its D2 tiers is.
         let models = if agent == "agy" {
@@ -339,7 +342,10 @@ pub fn recommend(
         models.push(("agy", t.model));
     }
     // opencode's free DeepSeek at max (user 2026-11-22); priority() puts it between agy and codex.
-    models.push(("opencode", crate::worker::OPENCODE_ALIAS));
+    // Retired 2026-12-10 (user): no DeepSeek; Claude, the lead, takes over when agy runs out.
+    if crate::worker::OPENCODE_ROUTED {
+        models.push(("opencode", crate::worker::OPENCODE_ALIAS));
+    }
     if mode == "read" && d <= 2 {
         // models.push(("copilot", "auto", false));
         models.push(("copilot", "auto"));
@@ -704,27 +710,18 @@ mod tests {
         );
     }
     #[test]
-    fn priority_is_agy_then_opencode_then_codex() {
+    fn opencode_is_never_routed_after_its_retirement() {
+        // The user retired the DeepSeek worker on 2026-12-10: agy, then Codex, then the lead.
         let b = brief("Build it", "src/main.rs", "true");
         let mut u = usage();
         u.0["opencode"] = json!({"agent": "opencode", "plan_type": "free"});
         let r = recommend_brief(&b, &u);
         assert_eq!(r.choice.agent, "agy");
-        let opencode = r.runner_up.unwrap();
-        assert_eq!(opencode.agent, "opencode");
-        assert_eq!(opencode.model.as_deref(), Some("deepseek"));
-        assert_eq!(opencode.effort.as_deref(), Some("max"));
+        assert_ne!(r.runner_up.map(|c| c.agent), Some("opencode".to_string()));
         u.0["agy"]["rateLimitReachedType"] = json!("weekly");
         let r = recommend_brief(&b, &u);
-        assert_eq!(r.choice.agent, "opencode");
-        assert_eq!(r.runner_up.unwrap().agent, "codex");
-        u.0["opencode"]["error"] = json!("rate limit");
-        u.0["opencode"]["exhausted"] = json!(true);
-        assert_eq!(recommend_brief(&b, &u).choice.agent, "codex");
-        assert_eq!(hint(&u), "baton:codex first");
-        u.0["opencode"] = json!({"agent": "opencode"});
-        // assert_eq!(hint(&u), "baton run opencode first (Bash, run_in_background)");
-        assert_eq!(hint(&u), "baton:opencode first");
+        assert_ne!(r.choice.agent, "opencode");
+        assert_ne!(hint(&u), "baton:opencode first");
     }
     #[test]
     fn hard_rules_win_even_with_overrides() {

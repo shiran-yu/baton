@@ -226,7 +226,15 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             //     return Err(Error::usage("worker must be codex, agy, copilot or auto"));
             // }
             if !["codex", "agy", "opencode", "copilot", "auto"].contains(&agent.as_str()) {
-                return Err(Error::usage("worker must be agy, opencode, codex, copilot or auto"));
+                return Err(Error::usage("worker must be agy, codex, copilot or auto"));
+            }
+            if agent == "opencode"
+                && !crate::worker::OPENCODE_ROUTED
+                && std::env::var("BATON_ALLOW_OPENCODE").as_deref() != Ok("1")
+            {
+                return Err(Error::usage(
+                    "the opencode (DeepSeek) worker was retired on 2026-12-10: use agy or codex, or keep the work with the lead",
+                ));
             }
             // Each worker's strongest model and highest effort (user 2026-10-29: reliability over cost).
             let (model, effort) = match agent.as_str() {

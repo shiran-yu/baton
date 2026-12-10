@@ -1294,6 +1294,7 @@ echo '{"type":"step_finish","sessionID":"ses_1","part":{"tokens":{"input":100,"o
         f.command()
             .env("BATON_OPENCODE", &fake)
             .env("BATON_OPENCODE_NO_NS", "1")
+            .env("BATON_ALLOW_OPENCODE", "1")
             .args(args)
             .output()
             .unwrap()
