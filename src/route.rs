@@ -249,7 +249,7 @@ pub fn agy_balanced(usage: &Usage, model: &str) -> bool {
 
 /// The user's worker order (2026-11-22): agy, then opencode (free DeepSeek), then Codex (free
 /// plan, no credit), then Copilot (premium requests).
-/// pi (step-5 on the research credit relay, competition repos only) comes first since 2026-12-10 (user: use the grant
+/// pi (step-5 on the research credit relay, any repo but qmri/FlowQmap since 2026-12-11) comes first since 2026-12-10 (user: use the grant
 /// as much as possible, in edit and read mode, at every difficulty).
 pub fn priority(agent: &str) -> u8 {
     match agent {
@@ -767,7 +767,7 @@ mod tests {
                 assert_eq!(r.choice.agent, "pi", "{mode} D{d}");
                 assert_eq!(r.choice.model, Some(crate::pi::model()));
                 assert_eq!(r.choice.effort.as_deref(), Some("max"));
-                // Outside ~/code/comps pi is never a candidate.
+                // Where the guard refuses (qmri/FlowQmap), pi is never a candidate.
                 let r = recommend(&class, &b, &[], &with_pi(999.0), THIRD_PARTY_CUTOFF, mode, false);
                 assert!(r.candidates.iter().all(|c| c.agent != "pi"), "{mode} D{d}");
             }

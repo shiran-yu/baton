@@ -1,7 +1,8 @@
 //! The pi worker (user, 2026-12-10): the pi coding agent on `step-5`, paid from a research credit
-//! grant served through a third-party relay. Because the relay sees every prompt and file the model
-//! reads, pi runs only on competition repositories under ~/code/comps/ (`guard`), and never on
-//! anything named qmri or FlowQmap, whatever the override says.
+//! grant served through a third-party relay, or on another provider of ~/.pi/agent/models.json
+//! named by `--model <provider>/<id>` (e.g. nebius/moonshotai/Kimi-K3.1-Pro). pi runs in any
+//! repository (user, 2026-12-11: the ~/code/comps-only rule is lifted), but never on anything
+//! named qmri or FlowQmap (`guard`), because the relay sees every prompt and file the model reads.
 //!
 //! pi has no sandbox of its own: it runs in a user+mount namespace with $HOME read-only, the
 //! worktree writable in edit mode (read-only in read mode), and only the task folder (pi's
@@ -59,6 +60,9 @@ pub struct Config {
     pub cost_refresh: Vec<String>,
     #[serde(default)]
     pub expiry: Option<String>,
+    /// keyfob secret of each other provider pi may run on, e.g. {"nebius": "nebius-api-key"}.
+    #[serde(default)]
+    pub secrets: std::collections::BTreeMap<String, String>,
 }
 
 impl Config {
@@ -116,24 +120,12 @@ fn user_home() -> PathBuf {
     crate::usage::user_home()
 }
 
-/// Folder every pi repository must live under: ~/code/comps.
-pub fn comps_root() -> PathBuf {
-    user_home().join("code/comps")
-}
-
-/// The data-safety guard. Refuses any path naming qmri or FlowQmap (always), and any path not
-/// strictly under ~/code/comps/ unless BATON_PI_ANYWHERE=1 (tests only).
+/// The data-safety guard: refuses any path naming qmri or FlowQmap.
 pub fn guard(paths: &[&Path]) -> Result<(), String> {
-    guard_with(paths, std::env::var("BATON_PI_ANYWHERE").as_deref() == Ok("1"))
-}
-
-pub fn guard_with(paths: &[&Path], anywhere: bool) -> Result<(), String> {
-    let root = comps_root();
-    let root = fs::canonicalize(&root).unwrap_or(root);
     for path in paths {
         // Check both the path as given and where it resolves, so a symlink cannot hide either.
         let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        for p in [path.to_path_buf(), real.clone()] {
+        for p in [path.to_path_buf(), real] {
             let lower = p.to_string_lossy().to_lowercase();
             if lower.contains("qmri") || lower.contains("flowqmap") {
                 return Err(format!(
@@ -141,13 +133,6 @@ pub fn guard_with(paths: &[&Path], anywhere: bool) -> Result<(), String> {
                     path.display()
                 ));
             }
-        }
-        if !anywhere && (real == root || !real.starts_with(&root)) {
-            return Err(format!(
-                "pi (research credit relay) runs only on competition repos under {}/: {} is outside",
-                root.display(),
-                path.display()
-            ));
         }
     }
     Ok(())
@@ -202,16 +187,15 @@ pub fn quota_error(message: &str) -> bool {
         .any(|s| lower.contains(s))
 }
 
-/// pi's config for this task: only the configured provider from ~/.pi/agent/models.json, the
-/// user's settings with the configured model as the default, and the MCP servers. pi locks files
+/// pi's config for this task: only the task's provider from ~/.pi/agent/models.json, the
+/// user's settings with the task's model as the default, and the MCP servers. pi locks files
 /// in its config folder, so it gets this writable copy rather than ~/.pi/agent.
-fn agent_dir(dir: &Path, config: &Config) -> Res<PathBuf> {
+fn agent_dir(dir: &Path, name: &str, model: &str) -> Res<PathBuf> {
     let src = user_home().join(".pi/agent");
     let dest = dir.join("pi-agent");
     fs::create_dir_all(&dest)?;
     let models: Value = paths::read_json(&src.join("models.json"))
         .map_err(|_| Error::new(1, "pi: cannot read ~/.pi/agent/models.json"))?;
-    let name = config.provider.as_str();
     let provider = models["providers"][name].clone();
     if !provider.is_object() {
         return Err(Error::new(
@@ -227,13 +211,10 @@ fn agent_dir(dir: &Path, config: &Config) -> Res<PathBuf> {
     if !settings.is_object() {
         settings = json!({});
     }
-    let id = config
-        .model
-        .strip_prefix(&format!("{name}/"))
-        .unwrap_or(&config.model);
+    let id = model.strip_prefix(&format!("{name}/")).unwrap_or(model);
     settings["defaultProvider"] = json!(name);
     settings["defaultModel"] = json!(id);
-    settings["enabledModels"] = json!([config.model]);
+    settings["enabledModels"] = json!([model]);
     paths::write_json(&dest.join("settings.json"), &settings)?;
     if src.join("mcp.json").exists() {
         fs::copy(src.join("mcp.json"), dest.join("mcp.json"))?;
@@ -303,14 +284,20 @@ impl Worker for Pi {
             return Err(Error::usage("task has no pi session"));
         }
         let config = config()?;
-        let agent = agent_dir(dir, &config)?;
+        let model = slug(&meta.model);
+        // "<provider>/<id>" runs on that provider when pi.json gives its secret; else the relay.
+        let (provider, secret) = match model.split_once('/') {
+            Some((p, _)) if config.secrets.contains_key(p) => (p.to_string(), config.secrets[p].clone()),
+            _ => (config.provider.clone(), config.secret.clone()),
+        };
+        let agent = agent_dir(dir, &provider, &model)?;
         let tmp = dir.join("tmp");
         fs::create_dir_all(&tmp)?;
-        let mut command = command(meta, dir, &config.secret)?;
+        let mut command = command(meta, dir, &secret)?;
         command
             .arg("--agent-dir")
             .arg(&agent)
-            .args(["--model", &slug(&meta.model)]);
+            .args(["--model", &model]);
         if !meta.effort.is_empty() {
             command.args(["--thinking", &meta.effort]);
         }
@@ -522,26 +509,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_allows_only_comps_and_never_qmri() {
+    fn guard_allows_any_repo_but_never_qmri() {
         let home = user_home();
-        let comps = comps_root();
-        let inside = comps.join("kaggle-x");
-        assert!(guard_with(&[&inside], false).is_ok());
-        assert!(guard_with(&[&comps], false).is_err(), "the comps folder itself is not a repo");
-        assert!(guard_with(&[&home.join("code/other")], false).is_err());
-        assert!(guard_with(&[Path::new("/tmp/x")], false).is_err());
-        // A lookalike prefix is outside.
-        assert!(guard_with(&[&home.join("code/comps-old/x")], false).is_err());
-        // The override lifts the folder rule only.
-        assert!(guard_with(&[Path::new("/tmp/x")], true).is_ok());
+        let inside = home.join("code/comps/kaggle-x");
+        assert!(guard(&[&inside]).is_ok());
+        assert!(guard(&[&home.join("code/poc")]).is_ok());
+        assert!(guard(&[Path::new("/tmp/x")]).is_ok());
         for bad in ["qmri-net", "FlowQmap", "flowqmap_v2", "QMRI"] {
-            let p = comps.join(bad);
-            let e = guard_with(&[&p], true).unwrap_err();
+            let p = home.join("code").join(bad);
+            let e = guard(&[&p]).unwrap_err();
             assert!(e.contains("qmri/FlowQmap"), "{bad}: {e}");
-            assert!(guard_with(&[&p], false).is_err());
         }
         // Every path counts.
-        assert!(guard_with(&[&inside, Path::new("/x/qmri")], true).is_err());
+        assert!(guard(&[&inside, Path::new("/x/qmri")]).is_err());
     }
 
     #[test]

@@ -1388,11 +1388,6 @@ echo '{"type":"agent_settled","aborted":false}'
     };
     let brief = f.brief("pi-task", "Write one file", "test -f src/output.txt");
     let b = brief.to_str().unwrap();
-    // Outside ~/code/comps pi refuses before any task state exists.
-    let out = pi(&f.repo, false, &["run", "pi", "--task", "pi-out", "--json", "--brief", b]);
-    assert_ne!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("runs only on competition repos"));
-    assert!(!f.home.join("tasks/pi-out").exists());
     // qmri/FlowQmap is refused even with the override.
     let flow = f.dir.join("FlowQmap-repo");
     fs::create_dir(&flow).unwrap();

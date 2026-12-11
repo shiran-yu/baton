@@ -1,6 +1,6 @@
 ---
 name: pi
-description: Relay one baton task to pi (step-5 on a research credit relay, competition repos under ~/code/comps only) and return its verified result. Use when the lead has written a brief file for pi; the prompt gives the brief path and any extra flags.
+description: Relay one baton task to pi (step-5 on a research credit relay, or --model nebius/moonshotai/Kimi-K3.1-Pro; any repo except qmri/FlowQmap) and return its verified result. Use when the lead has written a brief file for pi; the prompt gives the brief path and any extra flags.
 model: haiku
 tools: Bash
 maxTurns: 12
