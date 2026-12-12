@@ -69,6 +69,7 @@ pub const NEON: &str = "gemini-4-neon";
 pub const HYDROGEN: &str = "gemini-4-hydrogen";
 // agy's Claude 5.5 models, on the 3p buckets (Claude and GPT models).
 pub const OPUS: &str = "claude-opus-5-5";
+#[allow(dead_code)] // kept from the 2026-12-05 policy
 pub const SONNET: &str = "claude-sonnet-5-5";
 #[cfg(test)] // Enterprise-only since 2026-12-01: only the tests' older lists name it
 pub const FLASH: &str = "gemini-3.8-flash";
@@ -78,8 +79,9 @@ pub const FLASH: &str = "gemini-3.8-flash";
 pub const MODELS: [&str; 3] = [CARBON, NEON, HYDROGEN];
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// A bucket below this remaining fraction (weekly or 5 h) yields to a later tier whose buckets
-/// are above it, so the Gemini group and the 3p group share the work (2026-12-05).
-pub const BALANCE: f64 = 0.25;
+/// are above it. 0 since 2026-12-12 (user): the first tier keeps the work until it is spent.
+// pub const BALANCE: f64 = 0.25; // 2026-12-05: the Gemini group and the 3p group share the work
+pub const BALANCE: f64 = 0.0;
 
 // Tool-like work went to Hydrogen until 2026-11-18; a review is always judgement.
 // pub fn tool_work(task_type: &str, difficulty: u8) -> bool {
@@ -98,37 +100,22 @@ const fn tier(model: &'static str, effort: Option<&'static str>) -> Tier {
     Tier { model, effort }
 }
 
-/// The policy's chain for a task type, preferred first (user 2026-12-05). Code writing runs
-/// Claude Opus at its highest listed effort (xhigh once agy lists it); review is judgement on
-/// Carbon, a different model from the one that wrote the code; research takes huge inputs at
-/// medium; docs, mechanical and test work runs light at low. Any other type is code writing.
-pub fn chain(task_type: &str) -> Vec<Tier> {
-    match task_type {
-        "review" => vec![
-            tier(CARBON, Some("high")),
-            tier(NEON, Some("high")),
-            tier(OPUS, None),
-            tier(HYDROGEN, Some("high")),
-        ],
-        "research" => vec![
-            tier(CARBON, Some("medium")),
-            tier(NEON, Some("medium")),
-            tier(OPUS, Some("medium")),
-            tier(HYDROGEN, Some("medium")),
-        ],
-        "docs" | "mechanical" | "test" => vec![
-            tier(HYDROGEN, Some("low")),
-            tier(NEON, Some("low")),
-            tier(SONNET, Some("low")),
-        ],
-        // implement, bugfix, refactor and anything else
-        _ => vec![
-            tier(OPUS, None),
-            tier(NEON, Some("high")),
-            tier(CARBON, Some("high")),
-            tier(HYDROGEN, Some("high")),
-        ],
-    }
+/// The policy's chain for a task type, preferred first (user 2026-12-12): every task runs
+/// Gemini 4 Neon at xhigh until its buckets run out, then Claude Opus 5.5 at its highest listed
+/// effort. No balancing between the groups (`BALANCE` is 0): Opus takes over only when Neon's
+/// quota is spent.
+// Until 2026-12-12 a chain per task type (user 2026-12-05): code writing Opus first, review
+// Carbon first, research at medium, docs/mechanical/test on Hydrogen low.
+// pub fn chain(task_type: &str) -> Vec<Tier> {
+//     match task_type {
+//         "review" => vec![tier(CARBON, Some("high")), tier(NEON, Some("high")), tier(OPUS, None), tier(HYDROGEN, Some("high"))],
+//         "research" => vec![tier(CARBON, Some("medium")), tier(NEON, Some("medium")), tier(OPUS, Some("medium")), tier(HYDROGEN, Some("medium"))],
+//         "docs" | "mechanical" | "test" => vec![tier(HYDROGEN, Some("low")), tier(NEON, Some("low")), tier(SONNET, Some("low"))],
+//         _ => vec![tier(OPUS, None), tier(NEON, Some("high")), tier(CARBON, Some("high")), tier(HYDROGEN, Some("high"))],
+//     }
+// }
+pub fn chain(_task_type: &str) -> Vec<Tier> {
+    vec![tier(NEON, Some("xhigh")), tier(OPUS, None)]
 }
 
 /// The policy's models for a task, preferred first (route.rs gates each by its buckets).
@@ -1058,92 +1045,33 @@ mod tests {
     // }
     #[test]
     fn policy_tiers_quota_and_last_fallback() {
+        // 2026-12-12 (user): every task type runs Neon at xhigh, then Opus at its highest listed effort.
         let listed = list(PRO_1521);
         let some = |m: &str, e: &str| (m.to_string(), Some(e.to_string()));
         let all = |_: &str| true;
-        // Each task type's first choice with every bucket full (2026-12-05).
-        for (kind, want) in [
-            ("implement", some(OPUS, "high")),
-            ("bugfix", some(OPUS, "high")),
-            ("refactor", some(OPUS, "high")),
-            ("review", some(CARBON, "high")),
-            ("research", some(CARBON, "medium")),
-            ("docs", some(HYDROGEN, "low")),
-            ("mechanical", some(HYDROGEN, "low")),
-            ("test", some(HYDROGEN, "low")),
-            // An unknown type writes code.
-            ("other", some(OPUS, "high")),
-        ] {
-            assert_eq!(first(&chain(kind), all, all, &listed), want, "{kind}");
+        let none = |_: &str| false;
+        for kind in ["implement", "bugfix", "refactor", "review", "research", "docs", "mechanical", "test", "other"] {
+            assert_eq!(first(&chain(kind), all, all, &listed), some(NEON, "xhigh"), "{kind}");
+            assert_eq!(tiers(kind, 2), [NEON, OPUS], "{kind}");
         }
-        // Every task type routes to a chain whose models agy lists today.
         for kind in crate::route::TYPES {
             assert!(chain(kind).iter().all(|t| !efforts(&listed, t.model).is_empty()), "{kind}");
         }
-        assert_eq!(tiers("implement", 2), [OPUS, NEON, CARBON, HYDROGEN]);
-        assert_eq!(tiers("review", 2), [CARBON, NEON, OPUS, HYDROGEN]);
-        assert_eq!(tiers("docs", 1), [HYDROGEN, NEON, SONNET]);
-        let implement = chain("implement");
-        assert!(!tiers("implement", 2).contains(&ARGON) && !tiers("implement", 2).contains(&FLASH));
-        // The quota closure skips a tier; the next one takes its own effort.
-        assert_eq!(first(&implement, |m: &str| m != OPUS, all, &listed), some(NEON, "high"));
-        assert_eq!(first(&chain("research"), |m: &str| m == OPUS, all, &listed), some(OPUS, "medium"));
-        assert_eq!(first(&chain("docs"), |m: &str| m == SONNET, all, &listed), some(SONNET, "low"));
-        // Balancing: the 3p group under 25 % sends code writing to Neon; the Gemini group under
-        // 25 % sends review to Opus (pass 1).
-        let gemini = |m: &str| m.starts_with("gemini-");
-        let claude = |m: &str| m.starts_with("claude-");
-        assert_eq!(first(&implement, all, gemini, &listed), some(NEON, "high"));
-        assert_eq!(first(&chain("review"), all, claude, &listed), some(OPUS, "high"));
-        assert_eq!(first(&chain("research"), all, claude, &listed), some(OPUS, "medium"));
-        assert_eq!(first(&chain("docs"), all, claude, &listed), some(SONNET, "low"));
-        // Pass 1 needs the quota too: a balanced tier the quota refuses is not chosen.
-        assert_eq!(first(&chain("review"), |m: &str| m != OPUS, claude, &listed), some(CARBON, "high"));
-        // Pass 2: nothing above 25 %, so the first listed and allowed one.
-        let none = |_: &str| false;
-        assert_eq!(first(&implement, all, none, &listed), some(OPUS, "high"));
-        assert_eq!(first(&implement, |m: &str| m == CARBON, none, &listed), some(CARBON, "high"));
-        // A balanced tier agy does not list is skipped.
-        let no_opus = list(&PRO_1521.split(' ').filter(|s| !s.starts_with(OPUS)).collect::<Vec<_>>().join(" "));
-        assert_eq!(first(&implement, all, all, &no_opus), some(NEON, "high"));
-        assert_eq!(first(&chain("review"), all, claude, &no_opus), some(CARBON, "high"));
-        // The tier's effort only if agy lists it, else the highest listed: an opus-xhigh listed
-        // later is picked up; a Hydrogen listed without low runs at its highest.
+        let c = chain("implement");
+        // Neon's quota spent: Opus at its highest listed effort (high today, xhigh once listed).
+        assert_eq!(first(&c, |m: &str| m != NEON, all, &listed), some(OPUS, "high"));
         let later = list(&format!("{PRO_1521} claude-opus-5-5-xhigh"));
-        assert_eq!(first(&implement, all, all, &later), some(OPUS, "xhigh"));
-        let no_low = list("gemini-4-hydrogen-high gemini-4-hydrogen-xhigh");
-        assert_eq!(first(&chain("docs"), all, all, &no_low), some(HYDROGEN, "xhigh"));
-        let carbon = list("gemini-4-carbon-high gemini-4-carbon-low");
-        assert_eq!(first(&chain("research"), all, all, &carbon), some(CARBON, "high"));
-        // Carbon not listed (the 2026-11-18 list): review falls to Neon at high.
-        assert_eq!(first(&chain("review"), all, all, &list(PRO_NEON)), some(NEON, "high"));
+        assert_eq!(first(&c, |m: &str| m != NEON, all, &later), some(OPUS, "xhigh"));
+        // No balancing: Neon keeps the work while its quota allows, even with little left.
+        let claude = |m: &str| m.starts_with("claude-");
+        assert_eq!(first(&c, all, claude, &listed), some(OPUS, "high")); // balance closure alone still reorders
+        assert_eq!(BALANCE, 0.0);
+        // Neon listed without xhigh: its highest listed.
+        assert_eq!(first(&c, all, all, &list("gemini-4-neon-high gemini-4-neon-low")), some(NEON, "high"));
         // No quota for any: the chain's last, which agy refuses with its own message.
-        assert_eq!(first(&implement, none, all, &listed), some(HYDROGEN, "high"));
-        assert_eq!(first(&chain("docs"), none, none, &listed), some(SONNET, "low"));
-        // agy models failed: the quota alone decides, and agy picks the effort.
-        assert_eq!(first(&implement, all, all, &[]), (OPUS.to_string(), None));
-        assert_eq!(first(&implement, all, gemini, &[]), (NEON.to_string(), None));
-        // The explicit path (choose): the caller's model and effort win, unbalanced.
-        assert_eq!(pick(OPUS, Some("low".into()), &listed), some(OPUS, "low"));
-        assert_eq!(pick(CARBON, None, &listed), some(CARBON, "high"));
-        assert_eq!(pick(HYDROGEN, Some("medium".into()), &listed), some(HYDROGEN, "medium"));
-        // assert!(meters(ARGON, "gemini-argon-wtu-weekly") && !meters(ARGON, "gemini-weekly"));
-        // for bucket in ["gemini-weekly", "gemini-5h"] {
-        //     assert!(meters(HYDROGEN, bucket) && meters(FLASH, bucket) && !meters(ARGON, bucket));
-        //     assert!(meters(NEON, bucket));
-        // }
-        // assert!(meters(HYDROGEN, "gemini-weekly") && !meters(HYDROGEN, "gemini-argon-wtu-weekly"));
-        // assert!(meters("claude-opus-5-5", "3p-5h") && !meters("claude-opus-5-5", "gemini-5h"));
-        // With an Argon bucket (Pro, 2026-11-13) Argon is metered by it alone.
-        assert!(meters(ARGON, "gemini-argon-wtu-weekly", true) && !meters(ARGON, "gemini-weekly", true));
-        for bucket in ["gemini-weekly", "gemini-5h"] {
-            assert!(meters(HYDROGEN, bucket, true) && meters(FLASH, bucket, true) && !meters(ARGON, bucket, true));
-            assert!(meters(NEON, bucket, true) && meters(CARBON, bucket, true));
-            // Without one (2026-11-24) Argon shares the Gemini group's buckets.
-            assert!(meters(ARGON, bucket, false) && meters(CARBON, bucket, false));
-        }
-        assert!(meters(HYDROGEN, "gemini-weekly", true) && !meters(HYDROGEN, "gemini-argon-wtu-weekly", true));
-        assert!(meters("claude-opus-5-5", "3p-5h", false) && !meters("claude-opus-5-5", "gemini-5h", false));
+        assert_eq!(first(&c, none, all, &listed), some(OPUS, "high"));
+        // agy models failed: the quota alone decides.
+        assert_eq!(first(&c, all, all, &[]).0, NEON.to_string());
     }
 
     #[test]

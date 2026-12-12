@@ -113,7 +113,8 @@ implemented by Codex in its own worktree, verified by baton and reviewed before 
 | opencode worker: DeepSeek v4.1 Flash (free) at `max`; retired 2026-12-10 (`OPENCODE_ROUTED = false`: not routed, read, shown or synced by default; `baton run opencode` refuses) | retired |
 | pi worker (0.1.19): the pi coding agent on `step-5` (a research credit grant via a relay) at `max` thinking (its top reasoning_effort); provider, model, keyfob secret and balance files come from the local `~/.local/share/baton/pi.json` (pi unavailable without it); key only through `keyfob run <secret>`, in a user+mount namespace ($HOME read-only); fix rounds resume its session. Competition repos under `~/code/comps/` only (qmri/FlowQmap always refused); routed first there in edit and read mode while the grant has ≥ ¥5 and is unexpired (`PI_ROUTED`) | done |
 | agy chain Carbon (`gemini-4-carbon` at `high`), Neon, Hydrogen (Google AI Pro, agy 1.5.21: Argon and Flash are Enterprise-only and left the chain) | done; replaced 2026-12-05 |
-| agy chain per task type (0.1.16): code writing on Claude Opus 5.5, review and research on Carbon, docs/mechanical/test on Hydrogen low; a tier whose buckets are under 25 % yields to the other group (Gemini vs 3p) | done |
+| agy chain per task type (0.1.16): code writing on Claude Opus 5.5, review and research on Carbon, docs/mechanical/test on Hydrogen low; a tier whose buckets are under 25 % yields to the other group (Gemini vs 3p) | done; replaced 2026-12-12 |
+| agy chain (0.1.20): every task runs Gemini 4 Neon at `xhigh` until Gemini quota is spent, then Claude Opus 5.5 at its highest listed effort (`BALANCE = 0.0`) | done |
 | `baton setup` and release binaries for macOS and Linux (x86_64, arm64) | done; first tagged release pending |
 | Live token counts and quota for Codex while it works; quota and auth failures stop routing to that agent | done |
 

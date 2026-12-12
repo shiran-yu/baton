@@ -133,6 +133,11 @@ No `--ephemeral`: the rollout under `~/.codex/sessions/` carries live `token_cou
   which would hide the worktree's worker agent; and outside a trusted workspace agy soft-denies even
   reads, so `baton setup` adds `read_file(<root>/)` and `write_file(<root>/)` to agy's
   `permissions.allow`. Codex worktrees stay under `$BATON_HOME/wt/`.
+- Since 2026-12-12 (user, baton 0.1.20) one chain for every task (`agy::chain`): Gemini 4 Neon
+  (`gemini-4-neon`) at `xhigh` until the Gemini group's buckets are spent, then Claude Opus 5.5
+  (`claude-opus-5-5`) at the highest effort `agy models` lists (`high` today; `xhigh` once listed).
+  No quota balancing between groups (`agy::BALANCE = 0.0`): Opus takes over only once Neon is out.
+  The caller's `--model` and `--effort` still win.
 - Since 2026-12-05 (user, Google AI Pro) a chain per task type (`agy::chain`), each tier with its
   own effort, gated by the quota and balanced between agy's two bucket groups (Gemini; Claude and
   GPT, `3p`):

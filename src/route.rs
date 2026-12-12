@@ -893,13 +893,103 @@ mod tests {
     // Since 2026-12-01 (user, Google AI Pro): Carbon, Neon, Hydrogen; Argon is not in the chain.
     // Since 2026-12-05 (user): a chain per task type with quota balancing (agy::chain); the
     // test of 2026-11-13 to 12-01 (one chain, Carbon, Neon, Hydrogen) is replaced by this one.
+    // Until 2026-12-12 (user) a chain per task type with balancing; those two tests, kept for the record:
+    // #[test]
+    // fn agy_routes_by_task_type_and_balances_the_groups() {
+    //     use crate::agy::{CARBON, HYDROGEN, NEON, OPUS, SONNET};
+    //     let mut u = usage();
+    //     u.0["codex"]["error"] = json!("usage limit reached");
+    //     u.0["agy"]["windows"].as_array_mut().unwrap().extend([
+    //         json!({"id":"gemini-argon-wtu-weekly","used":0.1,"pace":0.5}),
+    //         json!({"id":"gemini-5h","used":0.2,"pace":0.5}),
+    //         json!({"id":"3p-weekly","used":0.0}),
+    //     ]);
+    //     let route = |goal: &str, u: &Usage| {
+    //         let b = brief(goal, "src/main.rs", "true");
+    //         recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read", false)
+    //     };
+    //     let agy = |r: &Routing| -> Vec<(String, bool)> {
+    //         r.candidates
+    //             .iter()
+    //             .filter(|c| c.agent == "agy")
+    //             .map(|c| (c.model.clone().unwrap(), c.score.is_some()))
+    //             .collect()
+    //     };
+    //     let pair = |m: &str, eligible: bool| (m.to_string(), eligible);
+    //     let choice = |r: &Routing| (r.choice.model.clone().unwrap(), r.choice.effort.clone());
+    //     let at = |m: &str, e: Option<&str>| (m.to_string(), e.map(String::from));
+    //     // Every bucket full: each type's first tier, with its own effort (None: highest listed).
+    //     let review = route("Review the parser", &u);
+    //     assert_eq!(choice(&review), at(CARBON, Some("high")));
+    //     assert_eq!(agy(&review), [pair(CARBON, true), pair(NEON, false), pair(OPUS, false), pair(HYDROGEN, false)]);
+    //     assert_eq!(review.candidates.iter().find(|c| c.agent == "agy" && c.score.is_none()).unwrap().skipped.as_deref(), Some("an earlier agy model of the policy is eligible"));
+    //     let mechanical = route("Rename the widget", &u);
+    //     assert_eq!(choice(&mechanical), at(HYDROGEN, Some("low")));
+    //     assert_eq!(agy(&mechanical), [pair(HYDROGEN, true), pair(NEON, false), pair(SONNET, false)]);
+    //     assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
+    //     assert_eq!(choice(&route("Fix a crash", &u)), at(OPUS, None));
+    //     // The Gemini group's 5 h bucket under 25 %: work moves to the 3p group.
+    //     u.0["agy"]["windows"][2]["used"] = json!(0.8);
+    //     let review = route("Review the parser", &u);
+    //     assert_eq!(choice(&review), at(OPUS, None));
+    //     assert_eq!(agy(&review)[0], pair(OPUS, true));
+    //     assert_eq!(choice(&route("Rename the widget", &u)), at(SONNET, Some("low")));
+    //     assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
+    //     // The 3p group under 25 % as well: the chain's order stands (pass 2).
+    //     u.0["agy"]["windows"][3]["used"] = json!(0.9);
+    //     assert_eq!(choice(&route("Review the parser", &u)), at(CARBON, Some("high")));
+    //     assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
+    //     // Only the 3p group low: code writing moves to Neon at high.
+    //     u.0["agy"]["windows"][2]["used"] = json!(0.2);
+    //     assert_eq!(choice(&route("Add a widget", &u)), at(NEON, Some("high")));
+    //     // The Gemini group used up: its models are short, Opus takes review.
+    //     u.0["agy"]["windows"][2]["used"] = json!(0.999);
+    //     let review = route("Review the parser", &u);
+    //     assert_eq!(choice(&review), at(OPUS, None));
+    //     for model in [CARBON, NEON, HYDROGEN] {
+    //         let c = review.candidates.iter().find(|c| c.model.as_deref() == Some(model)).unwrap();
+    //         assert_eq!(c.window.as_deref(), Some("gemini-5h"));
+    //         assert!(c.score.is_none());
+    //     }
+    //     // Both groups used up: no agy model is eligible.
+    //     u.0["agy"]["windows"][3]["used"] = json!(0.999);
+    //     assert_eq!(route("Review the parser", &u).choice.agent, "claude");
+    // }
+    //
+    // // Since 2026-11-24: agy 1.5.16 lists no Argon bucket; one Gemini group meters every Gemini model.
+    // #[test]
+    // fn agy_routes_carbon_first_on_one_gemini_group() {
+    //     use crate::agy::{CARBON, NEON};
+    //     let mut u = usage();
+    //     u.0["codex"]["error"] = json!("usage limit reached");
+    //     u.0["agy"]["windows"].as_array_mut().unwrap().extend([
+    //         json!({"id":"gemini-5h","used":0.2,"pace":0.5}),
+    //         json!({"id":"3p-weekly","used":0.0}),
+    //     ]);
+    //     let b = brief("Review the parser", "src/main.rs", "true");
+    //     let route = |u: &Usage| recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read", false);
+    //     assert_eq!(route(&u).choice.model.as_deref(), Some(CARBON));
+    //     // The group used up: Neon is out with Carbon, gated by the same 5 h bucket, and agy is not chosen.
+    //     u.0["agy"]["windows"][1]["used"] = json!(0.999);
+    //     let r = route(&u);
+    //     let neon = r.candidates.iter().find(|c| c.model.as_deref() == Some(NEON)).unwrap();
+    //     assert_eq!(neon.window.as_deref(), Some("gemini-5h"));
+    //     assert!(neon.score.is_none());
+    //     // assert_ne!(r.choice.agent, "agy");
+    //     // Since 2026-12-05 review's chain goes on to Opus, on the unused 3p group.
+    //     assert_eq!(r.choice.model.as_deref(), Some(crate::agy::OPUS));
+    //     u.0["agy"]["windows"][2]["used"] = json!(0.999);
+    //     assert_ne!(route(&u).choice.agent, "agy");
+    // }
+
+    // Since 2026-12-12 (user): every task type runs Neon at xhigh until the Gemini group is spent,
+    // then Opus at its highest listed effort; no balancing (agy::BALANCE is 0).
     #[test]
-    fn agy_routes_by_task_type_and_balances_the_groups() {
-        use crate::agy::{CARBON, HYDROGEN, NEON, OPUS, SONNET};
+    fn agy_routes_neon_then_opus() {
+        use crate::agy::{NEON, OPUS};
         let mut u = usage();
         u.0["codex"]["error"] = json!("usage limit reached");
         u.0["agy"]["windows"].as_array_mut().unwrap().extend([
-            json!({"id":"gemini-argon-wtu-weekly","used":0.1,"pace":0.5}),
             json!({"id":"gemini-5h","used":0.2,"pace":0.5}),
             json!({"id":"3p-weekly","used":0.0}),
         ]);
@@ -907,77 +997,25 @@ mod tests {
             let b = brief(goal, "src/main.rs", "true");
             recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read", false)
         };
-        let agy = |r: &Routing| -> Vec<(String, bool)> {
-            r.candidates
-                .iter()
-                .filter(|c| c.agent == "agy")
-                .map(|c| (c.model.clone().unwrap(), c.score.is_some()))
-                .collect()
-        };
-        let pair = |m: &str, eligible: bool| (m.to_string(), eligible);
-        let choice = |r: &Routing| (r.choice.model.clone().unwrap(), r.choice.effort.clone());
-        let at = |m: &str, e: Option<&str>| (m.to_string(), e.map(String::from));
-        // Every bucket full: each type's first tier, with its own effort (None: highest listed).
-        let review = route("Review the parser", &u);
-        assert_eq!(choice(&review), at(CARBON, Some("high")));
-        assert_eq!(agy(&review), [pair(CARBON, true), pair(NEON, false), pair(OPUS, false), pair(HYDROGEN, false)]);
-        assert_eq!(review.candidates.iter().find(|c| c.agent == "agy" && c.score.is_none()).unwrap().skipped.as_deref(), Some("an earlier agy model of the policy is eligible"));
-        let mechanical = route("Rename the widget", &u);
-        assert_eq!(choice(&mechanical), at(HYDROGEN, Some("low")));
-        assert_eq!(agy(&mechanical), [pair(HYDROGEN, true), pair(NEON, false), pair(SONNET, false)]);
-        assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
-        assert_eq!(choice(&route("Fix a crash", &u)), at(OPUS, None));
-        // The Gemini group's 5 h bucket under 25 %: work moves to the 3p group.
-        u.0["agy"]["windows"][2]["used"] = json!(0.8);
-        let review = route("Review the parser", &u);
-        assert_eq!(choice(&review), at(OPUS, None));
-        assert_eq!(agy(&review)[0], pair(OPUS, true));
-        assert_eq!(choice(&route("Rename the widget", &u)), at(SONNET, Some("low")));
-        assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
-        // The 3p group under 25 % as well: the chain's order stands (pass 2).
-        u.0["agy"]["windows"][3]["used"] = json!(0.9);
-        assert_eq!(choice(&route("Review the parser", &u)), at(CARBON, Some("high")));
-        assert_eq!(choice(&route("Add a widget", &u)), at(OPUS, None));
-        // Only the 3p group low: code writing moves to Neon at high.
-        u.0["agy"]["windows"][2]["used"] = json!(0.2);
-        assert_eq!(choice(&route("Add a widget", &u)), at(NEON, Some("high")));
-        // The Gemini group used up: its models are short, Opus takes review.
-        u.0["agy"]["windows"][2]["used"] = json!(0.999);
-        let review = route("Review the parser", &u);
-        assert_eq!(choice(&review), at(OPUS, None));
-        for model in [CARBON, NEON, HYDROGEN] {
-            let c = review.candidates.iter().find(|c| c.model.as_deref() == Some(model)).unwrap();
-            assert_eq!(c.window.as_deref(), Some("gemini-5h"));
-            assert!(c.score.is_none());
+        let model = |r: &Routing| r.choice.model.clone().unwrap();
+        for goal in ["Review the parser", "Rename the widget", "Add a widget", "Fix a crash"] {
+            let r = route(goal, &u);
+            assert_eq!(model(&r), NEON, "{goal}");
+            let agy: Vec<_> = r.candidates.iter().filter(|c| c.agent == "agy").map(|c| c.model.clone().unwrap()).collect();
+            assert_eq!(agy, [NEON, OPUS], "{goal}");
         }
-        // Both groups used up: no agy model is eligible.
-        u.0["agy"]["windows"][3]["used"] = json!(0.999);
-        assert_eq!(route("Review the parser", &u).choice.agent, "claude");
-    }
-
-    // Since 2026-11-24: agy 1.5.16 lists no Argon bucket; one Gemini group meters every Gemini model.
-    #[test]
-    fn agy_routes_carbon_first_on_one_gemini_group() {
-        use crate::agy::{CARBON, NEON};
-        let mut u = usage();
-        u.0["codex"]["error"] = json!("usage limit reached");
-        u.0["agy"]["windows"].as_array_mut().unwrap().extend([
-            json!({"id":"gemini-5h","used":0.2,"pace":0.5}),
-            json!({"id":"3p-weekly","used":0.0}),
-        ]);
-        let b = brief("Review the parser", "src/main.rs", "true");
-        let route = |u: &Usage| recommend(&classify(&b, None, None).unwrap(), &b, &[], u, THIRD_PARTY_CUTOFF, "read", false);
-        assert_eq!(route(&u).choice.model.as_deref(), Some(CARBON));
-        // The group used up: Neon is out with Carbon, gated by the same 5 h bucket, and agy is not chosen.
+        // Little left in the Gemini group: Neon still keeps the work.
+        u.0["agy"]["windows"][1]["used"] = json!(0.9);
+        assert_eq!(model(&route("Add a widget", &u)), NEON);
+        // The Gemini group spent: Opus takes over.
         u.0["agy"]["windows"][1]["used"] = json!(0.999);
-        let r = route(&u);
+        let r = route("Review the parser", &u);
+        assert_eq!(model(&r), OPUS);
         let neon = r.candidates.iter().find(|c| c.model.as_deref() == Some(NEON)).unwrap();
         assert_eq!(neon.window.as_deref(), Some("gemini-5h"));
         assert!(neon.score.is_none());
-        // assert_ne!(r.choice.agent, "agy");
-        // Since 2026-12-05 review's chain goes on to Opus, on the unused 3p group.
-        assert_eq!(r.choice.model.as_deref(), Some(crate::agy::OPUS));
+        // Both spent: agy is not chosen.
         u.0["agy"]["windows"][2]["used"] = json!(0.999);
-        assert_ne!(route(&u).choice.agent, "agy");
+        assert_ne!(route("Review the parser", &u).choice.agent, "agy");
     }
 }
