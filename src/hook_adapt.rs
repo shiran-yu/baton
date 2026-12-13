@@ -1,15 +1,22 @@
 use crate::{Error, Res};
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
 };
+
+/// Default child hook timeout when `--timeout` is not passed (5 s under AGY's 30 s default).
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub struct Options {
     pub host: String,
     pub event: String,
     pub mcp_matcher: Option<String>,
+    pub timeout: Option<Duration>,
     pub command: Vec<String>,
 }
 
@@ -248,12 +255,20 @@ fn agy_input(input: &Value, event: &str) -> Value {
         }
     }
     if event == "PostToolUse" {
+        // AGY's PostToolUse payload does not include tool output (hooks.md: "The hook
+        // doesn't get the original result in its input"), so `input["result"]` is absent
+        // on AGY today; forward it defensively if a host supplies it. Hooks that need
+        // tool stdout on AGY must read `transcriptPath` or ship a native `agy/` overlay.
         if !input["result"].is_null() {
             result["tool_response"] = input["result"].clone();
         }
         if let Some(err) = input["error"].as_str().filter(|s| !s.is_empty()) {
             result["error"] = json!(err);
         }
+    }
+    if event == "Stop" {
+        result["stop_hook_active"] =
+            json!(input["continuationActive"].as_bool().unwrap_or(false));
     }
     if event == "UserPromptSubmit" {
         result["prompt"] = json!(input["lastUserInput"].as_str().unwrap_or(""));
@@ -420,12 +435,47 @@ fn shell_words(text: &str) -> Vec<String> {
     words
 }
 
-fn execute(command: &[String], input: &Value, host: &str) -> Res<Output> {
+fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let grace = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < grace {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn execute(command: &[String], input: &Value, host: &str, timeout: Duration) -> Res<Output> {
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(root) = plugin_root(command) {
         cmd.env("CLAUDE_PLUGIN_ROOT", &root);
         cmd.env("PLUGIN_ROOT", &root);
@@ -442,16 +492,56 @@ fn execute(command: &[String], input: &Value, host: &str) -> Res<Output> {
     }
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
     let bytes = serde_json::to_vec(input)?;
-    // Drain stdout/stderr while writing, so a guard with substantial output cannot
-    // deadlock the adapter. A closed stdin is normal for a guard that exits early.
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            let _ = stdin.write_all(&bytes);
-        });
-        let output = child.wait_with_output();
-        let _ = writer.join();
-        output.map_err(Error::from)
+    let start = Instant::now();
+    let deadline = start + timeout;
+
+    // Drain stdout/stderr concurrently with writing stdin so a verbose guard cannot deadlock.
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&bytes);
+    });
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            kill_process_group(&mut child);
+            let _ = writer.join();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(Error::new(
+                124,
+                format!("hook timed out after {}ms", timeout.as_millis()),
+            ));
+        }
+        let step = if now.duration_since(start) < Duration::from_millis(20) {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(10)
+        };
+        std::thread::sleep(deadline.saturating_duration_since(now).min(step));
+    };
+    let _ = writer.join();
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
     })
 }
 
@@ -626,7 +716,12 @@ fn adapt(options: &Options) -> Res<(Option<Value>, i32)> {
     } else {
         raw_input.clone()
     };
-    let result = execute(&options.command, &input, &options.host)?;
+    let result = execute(
+        &options.command,
+        &input,
+        &options.host,
+        options.timeout.unwrap_or(DEFAULT_TIMEOUT),
+    )?;
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     if options.host == "codex" && result.status.code() == Some(2) {
@@ -1360,5 +1455,72 @@ mod tests {
         });
         let agy_deny = translate_pre_tool_output("agy", &raw, deny_output).unwrap();
         assert_eq!(agy_deny, json!({"decision": "deny", "reason": "hard block"}));
+    }
+
+    #[test]
+    fn stop_event_maps_continuation_active_to_stop_hook_active() {
+        let active = agy_input(
+            &json!({
+                "conversationId": "c1",
+                "executionNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": true
+            }),
+            "Stop",
+        );
+        assert_eq!(active["stop_hook_active"], true);
+
+        let inactive = agy_input(
+            &json!({
+                "conversationId": "c1",
+                "executionNum": 0,
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": false
+            }),
+            "Stop",
+        );
+        assert_eq!(inactive["stop_hook_active"], false);
+
+        let omitted = agy_input(&json!({"conversationId": "c1"}), "Stop");
+        assert_eq!(omitted["stop_hook_active"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_timeout_kills_child_process_group_including_grandchildren() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "baton-hook-timeout-pgid-{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!(
+            "/bin/sleep 30 & child=$!; echo $child > '{}'; wait",
+            pid_file.display()
+        );
+        let start = Instant::now();
+        let err = execute(
+            &["/bin/sh".into(), "-c".into(), script],
+            &json!({}),
+            "agy",
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, 124);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        if let Ok(pid_txt) = std::fs::read_to_string(&pid_file) {
+            let pid = pid_txt.trim();
+            if !pid.is_empty() {
+                // Give the OS a brief moment to reap after SIGKILL.
+                std::thread::sleep(Duration::from_millis(50));
+                let alive = Command::new("/bin/kill")
+                    .args(["-0", pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(!alive, "grandchild pid {pid} survived hook timeout");
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
     }
 }

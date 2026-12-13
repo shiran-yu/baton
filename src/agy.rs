@@ -493,6 +493,138 @@ fn drain_command(baton: &Path) -> String {
     format!("'{quoted}' agy-post-drain")
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0;
+
+fn post_feedback_fallback_dir() -> PathBuf {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime).join("baton-post-feedback");
+    }
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(cache).join("baton").join("post-feedback");
+    }
+    let home = usage::user_home();
+    if !home.as_os_str().is_empty() {
+        return home.join(".cache").join("baton").join("post-feedback");
+    }
+    std::env::temp_dir().join(format!("baton-post-feedback-{}", std::process::id()))
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path, enforce_0700: bool) -> Res<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(Error::new(
+                    1,
+                    format!(
+                        "refusing to use non-directory or symlink path {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            if enforce_0700 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            if enforce_0700 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir(dir: &Path, _enforce_0700: bool) -> Res<()> {
+    fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_append_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true).mode(0o600);
+    if O_NOFOLLOW != 0 {
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+#[cfg(not(unix))]
+fn open_append_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
+#[cfg(unix)]
+fn read_nofollow(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if O_NOFOLLOW != 0 {
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(not(unix))]
+fn read_nofollow(path: &Path) -> std::io::Result<String> {
+    fs::read_to_string(path)
+}
+
 /// Queue file for AGY PostToolUse hook feedback, drained on PostInvocation.
 pub fn post_feedback_path(raw_input: &Value) -> PathBuf {
     let conv: String = raw_input["conversationId"]
@@ -514,17 +646,20 @@ pub fn post_feedback_path(raw_input: &Value) -> PathBuf {
             .join("scratch")
             .join(format!(".baton_post_feedback_{conv}.jsonl"))
     } else {
-        PathBuf::from("/tmp/baton-post-feedback").join(format!("{conv}.jsonl"))
+        post_feedback_fallback_dir().join(format!("{conv}.jsonl"))
     }
 }
 
 /// Append one PostToolUse feedback line for later PostInvocation delivery.
 pub fn queue_post_feedback(raw_input: &Value, feedback: &str) -> Res<()> {
     let path = post_feedback_path(raw_input);
+    let is_fallback = raw_input["artifactDirectoryPath"]
+        .as_str()
+        .is_none_or(str::is_empty);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir(parent, is_fallback)?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let mut file = open_append_nofollow(&path)?;
     writeln!(file, "{}", serde_json::to_string(&json!({"feedback": feedback}))?)?;
     Ok(())
 }
@@ -544,7 +679,13 @@ pub fn post_drain() -> Res<i32> {
         }
     };
     let path = post_feedback_path(&raw_input);
-    if !path.is_file() {
+    if let Some(parent) = path.parent() {
+        if !fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir()) {
+            println!("{{}}");
+            return Ok(0);
+        }
+    }
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
         println!("{{}}");
         return Ok(0);
     }
@@ -553,7 +694,7 @@ pub fn post_drain() -> Res<i32> {
         println!("{{}}");
         return Ok(0);
     }
-    let content = fs::read_to_string(&draining).unwrap_or_default();
+    let content = read_nofollow(&draining).unwrap_or_default();
     let _ = fs::remove_file(&draining);
     let mut messages = Vec::new();
     for line in content.lines() {
@@ -1222,6 +1363,48 @@ mod tests {
         assert!(paths.is_empty() && more);
         let (_, more) = listed(&root, &["../**".into()]);
         assert!(!more);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_feedback_fallback_uses_private_dir_and_refuses_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("baton-fb-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Fallback path never lands under shared /tmp/baton-post-feedback
+        let fallback = post_feedback_path(&json!({"conversationId": "conv1"}));
+        assert!(!fallback.starts_with("/tmp/baton-post-feedback"), "{fallback:?}");
+
+        // Artifact path: symlink target must NOT be followed by queue_post_feedback
+        let art = root.join("art");
+        let scratch = art.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let victim = root.join("victim.txt");
+        fs::write(&victim, "original").unwrap();
+        let link = scratch.join(".baton_post_feedback_c_sym.jsonl");
+        symlink(&victim, &link).unwrap();
+
+        let err = queue_post_feedback(
+            &json!({"conversationId": "c_sym", "artifactDirectoryPath": art}),
+            "injected",
+        );
+        assert!(err.is_err(), "expected O_NOFOLLOW to reject symlink");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+
+        // Normal queue write creates 0o600 file and ensures 0o700 private dir
+        let priv_dir = root.join("private_dir");
+        ensure_private_dir(&priv_dir, true).unwrap();
+        assert_eq!(fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        let ok_input = json!({"conversationId": "c_ok", "artifactDirectoryPath": art});
+        queue_post_feedback(&ok_input, "hello").unwrap();
+        let ok_path = post_feedback_path(&ok_input);
+        assert_eq!(fs::metadata(&ok_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(read_nofollow(&ok_path).unwrap().contains("hello"));
+
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -896,7 +896,7 @@ impl Copilot {
 }
 
 // Bump when the staged layout changes: every plugin is then re-staged on the next sync.
-const CONVERTER: u64 = 5;
+const CONVERTER: u64 = 6;
 // opencode's staging; bumped when its output changes (3: the plugin-root note), so copies are restaged.
 const OPENCODE_CONVERTER: u64 = 3;
 // A referenced plugin-root entry larger than this stays behind (mo-academic-taste's corpus).
@@ -2848,8 +2848,13 @@ fn wrap_hook_handlers(
             Some(pattern) => format!(" --mcp-matcher {}", quote(pattern)),
             None => String::new(),
         };
+        let timeout_flag = handler["timeout"]
+            .as_u64()
+            .filter(|&t| t > 0)
+            .map(|t| format!(" --timeout {}", t.saturating_sub(2).max(1)))
+            .unwrap_or_default();
         handler["command"] = json!(format!(
-            "{exe} hook-adapt --from agy --event {claude_event}{mcp_flag} -- /bin/sh -c {}",
+            "{exe} hook-adapt --from agy --event {claude_event}{mcp_flag}{timeout_flag} -- /bin/sh -c {}",
             quote(&command)
         ));
         handlers.push(handler);

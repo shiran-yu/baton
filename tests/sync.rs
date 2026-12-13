@@ -314,7 +314,7 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
     let command = hooks["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
-    assert!(command.contains("hook-adapt --from agy --event PreToolUse --"));
+    assert!(command.contains("hook-adapt --from agy --event PreToolUse --timeout 7 --"));
     assert!(!command.contains("CLAUDE_PLUGIN_ROOT"));
     assert!(command.contains(f.dir.join(".gemini/config/plugins/alpha").to_str().unwrap()));
     assert!(!command.contains(f.dir.join("sources/alpha").to_str().unwrap()));
@@ -962,7 +962,7 @@ fn agy_stages_claude_native_skills_with_their_files() {
     assert!(!staged("native/docs").exists());
     assert_eq!(
         f.read_json("state/agy-plugins/native/.baton-sync.json")["converter"],
-        5
+        6
     );
     // A marker from an older converter is re-staged even at the same plugin version.
     let mut marker = f.read_json("state/agy-plugins/native/.baton-sync.json");

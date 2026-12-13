@@ -173,13 +173,23 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
         "agy-gate" => Ok(Cli::AgyGate),
         "agy-post-drain" => Ok(Cli::AgyPostDrain),
         "hook-adapt" => {
-            let (mut host, mut event, mut mcp_matcher) = (String::new(), String::new(), None);
+            let (mut host, mut event, mut mcp_matcher, mut timeout) =
+                (String::new(), String::new(), None, None);
             let mut command = Vec::new();
             while let Some(flag) = args.next() {
                 match flag.as_str() {
                     "--from" => host = value(&mut args, &flag)?,
                     "--event" => event = value(&mut args, &flag)?,
                     "--mcp-matcher" => mcp_matcher = Some(value(&mut args, &flag)?),
+                    "--timeout" => {
+                        let secs: u64 = value(&mut args, &flag)?
+                            .parse()
+                            .map_err(|_| Error::usage("--timeout must be a positive integer"))?;
+                        if secs == 0 {
+                            return Err(Error::usage("--timeout must be a positive integer"));
+                        }
+                        timeout = Some(std::time::Duration::from_secs(secs));
+                    }
                     "--" => {
                         command.extend(args);
                         break;
@@ -189,12 +199,13 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             }
             if !["agy", "codex"].contains(&host.as_str()) || event.is_empty() || command.is_empty()
             {
-                return Err(Error::usage("usage: baton hook-adapt --from <agy|codex> --event <ClaudeEvent> [--mcp-matcher <REGEX>] -- CMD [ARGS...]"));
+                return Err(Error::usage("usage: baton hook-adapt --from <agy|codex> --event <ClaudeEvent> [--mcp-matcher <REGEX>] [--timeout SECS] -- CMD [ARGS...]"));
             }
             Ok(Cli::HookAdapt(crate::hook_adapt::Options {
                 host,
                 event,
                 mcp_matcher,
+                timeout,
                 command,
             }))
         }
