@@ -488,7 +488,98 @@ fn gate_command(baton: &Path) -> String {
     format!("[ -z \"${GATE_ENV}\" ] && echo '{{\"decision\":\"allow\"}}' || '{quoted}' agy-gate")
 }
 
-fn install_gate() -> Res<()> {
+fn drain_command(baton: &Path) -> String {
+    let quoted = baton.display().to_string().replace('\'', "'\\''");
+    format!("'{quoted}' agy-post-drain")
+}
+
+/// Queue file for AGY PostToolUse hook feedback, drained on PostInvocation.
+pub fn post_feedback_path(raw_input: &Value) -> PathBuf {
+    let conv: String = raw_input["conversationId"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let conv = if conv.is_empty() {
+        "default".to_string()
+    } else {
+        conv
+    };
+    if let Some(artifact_dir) = raw_input["artifactDirectoryPath"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        Path::new(artifact_dir)
+            .join("scratch")
+            .join(format!(".baton_post_feedback_{conv}.jsonl"))
+    } else {
+        PathBuf::from("/tmp/baton-post-feedback").join(format!("{conv}.jsonl"))
+    }
+}
+
+/// Append one PostToolUse feedback line for later PostInvocation delivery.
+pub fn queue_post_feedback(raw_input: &Value, feedback: &str) -> Res<()> {
+    let path = post_feedback_path(raw_input);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    writeln!(file, "{}", serde_json::to_string(&json!({"feedback": feedback}))?)?;
+    Ok(())
+}
+
+/// `baton agy-post-drain`: global PostInvocation hook draining queued PostToolUse feedback.
+pub fn post_drain() -> Res<i32> {
+    let mut text = String::new();
+    let raw_input = match std::io::stdin()
+        .read_to_string(&mut text)
+        .ok()
+        .and_then(|_| serde_json::from_str::<Value>(&text).ok())
+    {
+        Some(v) if v.is_object() => v,
+        _ => {
+            println!("{{}}");
+            return Ok(0);
+        }
+    };
+    let path = post_feedback_path(&raw_input);
+    if !path.is_file() {
+        println!("{{}}");
+        return Ok(0);
+    }
+    let draining = path.with_extension(format!("draining.{}", std::process::id()));
+    if fs::rename(&path, &draining).is_err() {
+        println!("{{}}");
+        return Ok(0);
+    }
+    let content = fs::read_to_string(&draining).unwrap_or_default();
+    let _ = fs::remove_file(&draining);
+    let mut messages = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(msg) = val["feedback"].as_str().filter(|s| !s.is_empty()) {
+                messages.push(msg.to_string());
+            }
+        }
+    }
+    if messages.is_empty() {
+        println!("{{}}");
+    } else {
+        let combined = messages.join("\n\n");
+        println!(
+            "{}",
+            json!({"injectSteps": [{"systemMessage": {"systemMessage": combined}}]})
+        );
+    }
+    Ok(0)
+}
+
+pub fn install_global_hooks() -> Res<()> {
     let home = usage::user_home();
     if home.as_os_str().is_empty() {
         return Err(Error::usage("HOME must be set for agy runs"));
@@ -502,13 +593,17 @@ fn install_gate() -> Res<()> {
         _ => json!({}),
     };
     let baton = std::env::current_exe()?;
-    let entry = json!({
+    let gate_entry = json!({
         "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": gate_command(&baton), "timeout": 10}]}]
     });
-    if hooks["baton-gate"] == entry {
+    let drain_entry = json!({
+        "PostInvocation": [{"type": "command", "command": drain_command(&baton), "timeout": 5}]
+    });
+    if hooks["baton-gate"] == gate_entry && hooks["baton-post-feedback"] == drain_entry {
         return Ok(());
     }
-    hooks["baton-gate"] = entry;
+    hooks["baton-gate"] = gate_entry;
+    hooks["baton-post-feedback"] = drain_entry;
     fs::create_dir_all(path.parent().unwrap())?;
     // Rename so a concurrent agy never reads a half-written file.
     let temp = path.with_file_name(format!(".hooks.json.baton.{}.tmp", std::process::id()));
@@ -538,7 +633,7 @@ pub fn gate() -> Res<i32> {
 
 impl Agy {
     pub fn new(dir: &Path, meta: &Meta, files: &[String]) -> Res<Self> {
-        install_gate()?;
+        install_global_hooks()?;
         fs::write(dir.join("schema.json"), codex::SCHEMA)?;
         let binary = std::env::var_os("BATON_AGY").unwrap_or_else(|| "agy".into());
         let binary =

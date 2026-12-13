@@ -41,7 +41,12 @@ case "$*" in
   'plugin validate --json '*)
     [ -f "$4/plugin.json" ] || exit 7
     if [ "$FAIL_VALIDATE" = 1 ]; then echo '{"valid":false,"errors":["bad plugin"]}'; else echo '{"valid":true}'; fi ;;
-  'plugin install '*) [ "$FAIL_INSTALL" != 1 ] || exit 8 ;;
+  'plugin install '*)
+    [ "$FAIL_INSTALL" != 1 ] || exit 8
+    name="${3##*/}"
+    /bin/mkdir -p "$HOME/.gemini/config/plugins"
+    /bin/rm -rf "$HOME/.gemini/config/plugins/$name"
+    /bin/cp -R "$3" "$HOME/.gemini/config/plugins/$name" ;;
   *) exit 9 ;;
 esac
 "#);
@@ -288,7 +293,10 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
         .unwrap();
     assert!(command.contains("hook-adapt --from agy --event PreToolUse --"));
     assert!(!command.contains("CLAUDE_PLUGIN_ROOT"));
-    assert!(command.contains(f.dir.join("sources/alpha").to_str().unwrap()));
+    assert!(command.contains(f.dir.join(".gemini/config/plugins/alpha").to_str().unwrap()));
+    assert!(!command.contains(f.dir.join("sources/alpha").to_str().unwrap()));
+    assert!(f.dir.join("state/agy-plugins/alpha/hooks/guard.sh").is_file());
+    assert!(!f.dir.join("state/agy-plugins/alpha/hooks/hooks.json").exists());
     assert_ne!(
         fs::metadata(f.dir.join("state/agy-plugins/alpha/bin/tool"))
             .unwrap()
@@ -663,7 +671,7 @@ fn hook_agy_tool_decisions_fail_closed_and_translate_input() {
     for (name, body, expected) in [
         ("allow", "echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}'", "allow"),
         ("deny", "echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"blocked\"}}'", "deny"),
-        ("ask", "echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"approval needed\"}}'", "deny"),
+        ("ask", "echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"approval needed\"}}'", "ask"),
         ("crash", "echo guard-crashed >&2; exit 1", "deny"),
         ("signal", "kill -TERM $$", "deny"),
         ("exit2", "echo explicit-block >&2; exit 2", "deny"),
@@ -675,7 +683,7 @@ fn hook_agy_tool_decisions_fail_closed_and_translate_input() {
         let script = f.script(name, &format!("/bin/cat > \"$BATON_HOME/input.json\"\n{body}"));
         let output = parsed(&f.hook("agy", "PreToolUse", &[script.to_str().unwrap()], &agy_tool("echo safe")));
         assert_eq!(output["decision"], expected, "{name}: {output}");
-        if expected == "deny" { assert!(output["reason"].as_str().is_some_and(|s| !s.is_empty())); }
+        if expected == "deny" || expected == "ask" { assert!(output["reason"].as_str().is_some_and(|s| !s.is_empty())); }
         let input = f.read_json("state/input.json");
         assert_eq!(input["session_id"], "session-1");
         assert_eq!(input["cwd"], "/workspace");
@@ -931,7 +939,7 @@ fn agy_stages_claude_native_skills_with_their_files() {
     assert!(!staged("native/docs").exists());
     assert_eq!(
         f.read_json("state/agy-plugins/native/.baton-sync.json")["converter"],
-        3
+        4
     );
     // A marker from an older converter is re-staged even at the same plugin version.
     let mut marker = f.read_json("state/agy-plugins/native/.baton-sync.json");
@@ -1038,6 +1046,7 @@ fn hook_agy_1530_file_edits_env_cwd_prompt_exit2_posttooluse_and_mcp_overwrite()
     assert_eq!(seen["tool_input"]["file_path"], "/repo/main.tex");
     assert_eq!(seen["tool_input"]["old_string"], "old line");
     assert_eq!(seen["tool_input"]["new_string"], "new line");
+    assert_eq!(seen["tool_input"]["replace_all"], true);
     let env_parts: Vec<String> = fs::read_to_string(f.dir.join("state/env"))
         .unwrap()
         .split('|')
@@ -1075,8 +1084,8 @@ fn hook_agy_1530_file_edits_env_cwd_prompt_exit2_posttooluse_and_mcp_overwrite()
     assert_eq!(
         seen["tool_input"]["edits"],
         json!([
-            {"old_string": "a", "new_string": "b"},
-            {"old_string": "c", "new_string": "d"}
+            {"old_string": "a", "new_string": "b", "replace_all": true},
+            {"old_string": "c", "new_string": "d", "replace_all": true}
         ])
     );
 
@@ -1152,13 +1161,18 @@ fn hook_agy_1530_file_edits_env_cwd_prompt_exit2_posttooluse_and_mcp_overwrite()
         json!({"decision": "continue", "reason": "tests still failing"})
     );
 
-    // 4. PostToolUse forwards result -> tool_response and surfaces both additionalContext and exit 2 via overwriteResult.
+    // 4. PostToolUse forwards result -> tool_response, returns {} (never wipes stdout via overwriteResult),
+    //    queues both JSON additionalContext and exit-2 stderr, and `baton agy-post-drain` drains all queued
+    //    items in order on PostInvocation.
+    let artifact_dir = f.dir.join("artifacts");
     let post_ctx = f.script(
         "post-ctx",
         "/bin/cat > \"$BATON_HOME/post-in.json\"\n\
          echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"recorded job 42\"}}'",
     );
     let post_payload = json!({
+        "conversationId": "conv-post-1",
+        "artifactDirectoryPath": artifact_dir,
         "toolCall": {"name": "run_command", "args": {"CommandLine": "sbatch job.sh"}},
         "result": "Submitted batch job 42"
     });
@@ -1172,33 +1186,55 @@ fn hook_agy_1530_file_edits_env_cwd_prompt_exit2_posttooluse_and_mcp_overwrite()
         f.read_json("state/post-in.json")["tool_response"],
         "Submitted batch job 42"
     );
-    assert_eq!(
-        out,
-        json!({"overwriteResult": "Submitted batch job 42\n\n[hook feedback]: recorded job 42"})
-    );
+    assert_eq!(out, json!({}));
 
     let post_exit2 = f.script("post-exit2", "echo 'banned phrase on line 9' >&2; exit 2");
     let out = parsed(&f.hook(
         "agy",
         "PostToolUse",
         &[post_exit2.to_str().unwrap()],
-        &json!({"toolCall": {"name": "edit_file", "args": {"Path": "/a.tex"}}, "result": "edited"}),
+        &json!({
+            "conversationId": "conv-post-1",
+            "artifactDirectoryPath": artifact_dir,
+            "toolCall": {"name": "edit_file", "args": {"Path": "/a.tex"}}
+        }),
     ));
-    assert_eq!(
-        out,
-        json!({"overwriteResult": "edited\n\n[hook feedback]: banned phrase on line 9"})
-    );
+    assert_eq!(out, json!({}));
 
-    let out_empty_orig = parsed(&f.hook(
-        "agy",
-        "PostToolUse",
-        &[post_exit2.to_str().unwrap()],
-        &json!({"toolCall": {"name": "edit_file", "args": {"Path": "/a.tex"}}}),
-    ));
+    let drain = |payload: &Value| -> Value {
+        let mut child = f
+            .command()
+            .args(["agy-post-drain"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        parsed(&child.wait_with_output().unwrap())
+    };
+    let drain_payload = json!({
+        "conversationId": "conv-post-1",
+        "artifactDirectoryPath": artifact_dir
+    });
+    let drained = drain(&drain_payload);
     assert_eq!(
-        out_empty_orig,
-        json!({"overwriteResult": "[hook feedback]: banned phrase on line 9"})
+        drained,
+        json!({
+            "injectSteps": [{
+                "systemMessage": {
+                    "systemMessage": "recorded job 42\n\nbanned phrase on line 9"
+                }
+            }]
+        })
     );
+    // Draining a second time is a no-op returning {}.
+    assert_eq!(drain(&drain_payload), json!({}));
 
     // 5. Non-MCP updatedInput -> AGY overwrite + Codex updatedInput auto-adds permissionDecision=allow.
     let rewrite_cmd = f.script(
@@ -1267,7 +1303,7 @@ fn sync_preserves_mcp_matchers_and_adapts_call_mcp_tool_with_updated_input() {
     let hooks = f.read_json("state/agy-plugins/poster/hooks.json");
     let pre = hooks["poster"]["PreToolUse"].as_array().unwrap();
     assert_eq!(pre.len(), 1);
-    assert_eq!(pre[0]["matcher"], "call_mcp_tool");
+    assert_eq!(pre[0]["matcher"], "call_mcp_tool|mcp_.*");
     let cmd = pre[0]["hooks"][0]["command"].as_str().unwrap();
     assert!(
         cmd.contains("--mcp-matcher 'mcp__.*[Ff]igma.*__use_figma'"),
@@ -1506,4 +1542,137 @@ fn baton_codex_hooks_and_quota_hint_support_plugin_root() {
 
     let quota_hint = include_str!("../plugins/baton/hooks/quota-hint.sh");
     assert!(quota_hint.contains("${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-"));
+}
+
+#[test]
+fn sync_v4_native_hooks_empty_hooks_lean4_bootstrap_and_global_post_drain() {
+    let f = Fixture::new();
+    f.write_json(
+        "claude/installed_plugins.json",
+        &json!({"version": 2, "plugins": {
+            "keyfob@my-develop-plugins": [{"installPath": f.dir.join("sources/keyfob"), "version": "0.2.3", "scope": "user"}],
+            "emptyhooks@my-develop-plugins": [{"installPath": f.dir.join("sources/emptyhooks"), "version": "0.1.0", "scope": "user"}],
+            "lean4@yushiran-research": [{"installPath": f.dir.join("sources/lean4"), "version": "4.12.0", "scope": "user"}],
+            "yutaste@yushiran-research": [{"installPath": f.dir.join("sources/yutaste"), "version": "0.1.2", "scope": "user"}]
+        }}),
+    );
+    f.write_json(
+        "claude/known_marketplaces.json",
+        &json!({
+            "my-develop-plugins": {"installLocation": f.dir.join("m-dev")},
+            "yushiran-research": {"installLocation": f.dir.join("m-res")}
+        }),
+    );
+
+    // 1. Native AGY hooks.json (keyfob): copied verbatim + hooks/ copied minus hooks/hooks.json.
+    f.write_json(
+        "sources/keyfob/.claude-plugin/plugin.json",
+        &json!({"name": "keyfob", "version": "0.2.3", "description": "Keyfob"}),
+    );
+    f.write_json(
+        "sources/keyfob/hooks.json",
+        &json!({
+            "keyfob-guard": {
+                "PreToolUse": [{"matcher": "run_command|read_file|view_file", "hooks": [{"type": "command", "command": "python3 ./hooks/agy_guard.py ./bin/keyfob", "timeout": 15}]}]
+            },
+            "keyfob-capture": {
+                "PreInvocation": [{"type": "command", "command": "python3 ./hooks/agy_capture.py ./bin/keyfob", "timeout": 60}]
+            }
+        }),
+    );
+    f.write_json(
+        "sources/keyfob/hooks/hooks.json",
+        &json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "old"}]}]}}),
+    );
+    f.write("sources/keyfob/hooks/agy_guard.py", "print('guard')\n");
+    f.write("sources/keyfob/hooks/agy_capture.py", "print('capture')\n");
+    f.write("sources/keyfob/hooks/agy_common.py", "X = 1\n");
+    f.write("sources/keyfob/hooks/codex_capture.py", "Y = 2\n");
+    f.write("sources/keyfob/bin/keyfob", "#!/bin/sh\ntrue\n");
+
+    // 2. Empty Claude hooks/hooks.json (context-compress / lab / isambard-skill): NO hooks.json emitted.
+    f.write_json(
+        "sources/emptyhooks/.claude-plugin/plugin.json",
+        &json!({"name": "emptyhooks", "version": "0.1.0", "description": "Empty"}),
+    );
+    f.write_json("sources/emptyhooks/hooks/hooks.json", &json!({"hooks": {}}));
+
+    // 3. lean4: SessionStart bootstrap.sh gets --host codex and .codex-plugin/plugin.json staged.
+    f.write_json(
+        "sources/lean4/.claude-plugin/plugin.json",
+        &json!({"name": "lean4", "version": "4.12.0", "description": "Lean 4"}),
+    );
+    f.write_json(
+        "sources/lean4/.codex-plugin/plugin.json",
+        &json!({"name": "lean4", "version": "4.12.0"}),
+    );
+    f.write_json(
+        "sources/lean4/hooks/hooks.json",
+        &json!({"hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/bootstrap.sh"}]}]}}),
+    );
+    f.write("sources/lean4/hooks/bootstrap.sh", "#!/bin/sh\necho \"$*\"\n");
+    f.write_json("sources/lean4/hooks/codex-hooks.json", &json!({"hooks": {}}));
+    f.write("sources/lean4/lib/scripts/preflight_env.sh", "#!/bin/sh\ntrue\n");
+
+    // 4. Root-skill plugin with nested hooks/hooks.json & scripts/ (yu-writing-taste shape).
+    f.write_json(
+        "sources/yutaste/.claude-plugin/plugin.json",
+        &json!({"name": "yutaste", "version": "0.1.2", "description": "Taste"}),
+    );
+    f.write(
+        "sources/yutaste/SKILL.md",
+        "---\nname: yutaste\ndescription: Taste\n---\nUses hooks/tex_lint.py and scripts/live_grep.py.\n",
+    );
+    f.write_json(
+        "sources/yutaste/hooks/hooks.json",
+        &json!({"hooks": {"PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "python3 -S \"${CLAUDE_PLUGIN_ROOT}/hooks/tex_lint.py\""}]}]}}),
+    );
+    f.write("sources/yutaste/hooks/tex_lint.py", "print('{}')\n");
+    f.write("sources/yutaste/scripts/live_grep.py", "X = 1\n");
+
+    success(&f.call(&["sync", "--to", "agy"]));
+
+    // keyfob native hooks preserved
+    let kf_hooks = f.read_json("state/agy-plugins/keyfob/hooks.json");
+    assert!(kf_hooks.get("keyfob-guard").is_some());
+    assert!(kf_hooks.get("keyfob-capture").is_some());
+    assert!(f.dir.join("state/agy-plugins/keyfob/hooks/agy_guard.py").is_file());
+    assert!(f.dir.join("state/agy-plugins/keyfob/hooks/agy_capture.py").is_file());
+    assert!(f.dir.join("state/agy-plugins/keyfob/hooks/codex_capture.py").is_file());
+    assert!(!f.dir.join("state/agy-plugins/keyfob/hooks/hooks.json").exists());
+
+    // emptyhooks emits NO hooks.json
+    assert!(!f.dir.join("state/agy-plugins/emptyhooks/hooks.json").exists());
+
+    // lean4 bootstrap.sh has --host codex and points to ~/.gemini/config/plugins/lean4
+    let lean_hooks = f.read_json("state/agy-plugins/lean4/hooks.json");
+    let boot_cmd = lean_hooks["lean4"]["SessionStart"][0]["command"].as_str().unwrap();
+    assert!(boot_cmd.contains("bootstrap.sh --host codex"), "{boot_cmd}");
+    assert!(
+        boot_cmd.contains(f.dir.join(".gemini/config/plugins/lean4").to_str().unwrap()),
+        "{boot_cmd}"
+    );
+    assert!(!boot_cmd.contains("sources/lean4"), "{boot_cmd}");
+    assert!(f.dir.join("state/agy-plugins/lean4/.codex-plugin/plugin.json").is_file());
+    assert!(f.dir.join("state/agy-plugins/lean4/hooks/codex-hooks.json").is_file());
+
+    // yutaste strips nested skills/yutaste/hooks/hooks.json and stages root hooks/ + scripts/
+    assert!(!f.dir.join("state/agy-plugins/yutaste/skills/yutaste/hooks/hooks.json").exists());
+    assert!(f.dir.join("state/agy-plugins/yutaste/hooks/tex_lint.py").is_file());
+    assert!(f.dir.join("state/agy-plugins/yutaste/scripts/live_grep.py").is_file());
+    let yu_hooks = f.read_json("state/agy-plugins/yutaste/hooks.json");
+    let yu_cmd = yu_hooks["yutaste"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+    assert!(
+        yu_cmd.contains(f.dir.join(".gemini/config/plugins/yutaste").to_str().unwrap()),
+        "{yu_cmd}"
+    );
+    assert!(!yu_cmd.contains("sources/yutaste"), "{yu_cmd}");
+
+    // Global ~/.gemini/config/hooks.json has both baton-gate and baton-post-feedback
+    let global = f.read_json(".gemini/config/hooks.json");
+    assert!(global["baton-gate"]["PreToolUse"].is_array());
+    let drain_cmd = global["baton-post-feedback"]["PostInvocation"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(drain_cmd.ends_with("' agy-post-drain"), "{drain_cmd}");
 }

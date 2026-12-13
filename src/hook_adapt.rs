@@ -102,6 +102,11 @@ fn mcp_server_and_tool(input: &Value) -> Option<(&str, &str)> {
     Some((server, tool))
 }
 
+fn mcp_eager_tool_name(input: &Value) -> Option<&str> {
+    let name = input["toolCall"]["name"].as_str()?;
+    (name.starts_with("mcp_") && name != "call_mcp_tool").then_some(name)
+}
+
 fn first_str_alias(args: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
     keys.iter()
         .find_map(|key| args.get(*key).and_then(Value::as_str))
@@ -128,13 +133,16 @@ fn agy_input(input: &Value, event: &str) -> Value {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             result["tool_input"] = inner;
+        } else if let Some(raw_name) = mcp_eager_tool_name(input) {
+            result["tool_name"] = json!(raw_name);
+            result["tool_input"] = input["toolCall"]["args"].clone();
         } else {
-            let mut tool_name = claude_tool(
-                input["toolCall"]["name"].as_str().unwrap_or(""),
-            )
-            .to_string();
+            let raw_tool_name = input["toolCall"]["name"].as_str().unwrap_or("");
+            let mut tool_name = claude_tool(raw_tool_name).to_string();
             let mut args = input["toolCall"]["args"].clone();
             if let Some(args) = args.as_object_mut() {
+                let edit_replace_all = raw_tool_name == "edit_file"
+                    || args.get("AllowMultiple").and_then(Value::as_bool) == Some(true);
                 if let Some(command) =
                     first_str_alias(args, &["CommandLine", "command", "Command", "cmd"])
                 {
@@ -155,6 +163,9 @@ fn agy_input(input: &Value, event: &str) -> Value {
                 if !args.get("old_string").is_some_and(Value::is_string) {
                     if let Some(old) = first_str_alias(args, &["Target", "TargetContent"]) {
                         args.insert("old_string".into(), json!(old));
+                        if edit_replace_all && !args.contains_key("replace_all") {
+                            args.insert("replace_all".into(), json!(true));
+                        }
                     }
                 }
                 if !args.get("new_string").is_some_and(Value::is_string) {
@@ -185,7 +196,14 @@ fn agy_input(input: &Value, event: &str) -> Value {
                                 &["new_string", "Replacement", "ReplacementContent"],
                             )
                             .unwrap_or_default();
-                            json!({"old_string": old, "new_string": new})
+                            let item_replace_all = edit_replace_all
+                                || item.get("replace_all").and_then(Value::as_bool) == Some(true)
+                                || item.get("AllowMultiple").and_then(Value::as_bool) == Some(true);
+                            if item_replace_all {
+                                json!({"old_string": old, "new_string": new, "replace_all": true})
+                            } else {
+                                json!({"old_string": old, "new_string": new})
+                            }
                         })
                         .collect();
                     args.insert("edits".into(), json!(mapped));
@@ -415,22 +433,72 @@ fn deny(host: &str, reason: &str) -> Value {
 fn reason(output: &Value) -> &str {
     output["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
-        .or_else(|| output["reason"].as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| output["reason"].as_str().filter(|s| !s.is_empty()))
         .unwrap_or("guard requested permission; this host cannot safely prompt")
 }
 
-fn post_tool_overwrite(raw_input: &Value, feedback: &str) -> Value {
-    let orig = match &raw_input["result"] {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    };
-    let combined = if orig.is_empty() {
-        format!("[hook feedback]: {feedback}")
-    } else {
-        format!("{orig}\n\n[hook feedback]: {feedback}")
-    };
-    json!({"overwriteResult": combined})
+fn ask_reason(output: &Value) -> &str {
+    output["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| output["reason"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("guard requested permission")
+}
+
+fn translate_pre_tool_output(host: &str, raw_input: &Value, mut output: Value) -> Res<Value> {
+    if !output.is_object() {
+        return Err(Error::new(1, "guard output must be a JSON object"));
+    }
+    let permission = &output["hookSpecificOutput"]["permissionDecision"];
+    let decision = permission.as_str().unwrap_or("");
+    if !permission.is_null() && !permission.is_string() {
+        return Err(Error::new(1, "guard permission decision must be a string"));
+    }
+    let is_ask = decision == "ask" || (decision.is_empty() && output["decision"] == "ask");
+    let is_deny = decision == "deny" || output["decision"] == "block";
+    if host == "agy" {
+        if is_ask {
+            return Ok(json!({"decision": "ask", "reason": ask_reason(&output)}));
+        }
+        if is_deny {
+            return Ok(deny("agy", reason(&output)));
+        }
+    }
+    if is_ask && host == "codex" {
+        output["hookSpecificOutput"]["permissionDecision"] = json!("deny");
+        if output["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
+            output["hookSpecificOutput"]["permissionDecisionReason"] =
+                json!("guard requested permission; Codex cannot safely prompt");
+        }
+        return Ok(output);
+    }
+    if !["", "allow", "deny"].contains(&decision) {
+        return Err(Error::new(1, "unknown guard permission decision"));
+    }
+    if host == "codex"
+        && decision.is_empty()
+        && output["hookSpecificOutput"].get("updatedInput").is_some()
+    {
+        output["hookSpecificOutput"]["permissionDecision"] = json!("allow");
+    }
+    if host == "agy" {
+        let updated = output["hookSpecificOutput"]
+            .get("updatedInput")
+            .or_else(|| output.get("updatedInput"))
+            .filter(|v| v.is_object());
+        output = match updated {
+            Some(updated) => json!({
+                "decision": "allow",
+                "overwrite": agy_overwrite(raw_input, updated),
+            }),
+            None => json!({"decision":"allow"}),
+        };
+    }
+    Ok(output)
 }
 
 fn post_tool_feedback(output: &Value) -> String {
@@ -456,6 +524,24 @@ fn mcp_matches(pattern: &str, server: &str, tool: &str) -> bool {
     let double = format!("mcp__{server}__{tool}");
     let single = format!("mcp__{server}_{tool}");
     regex::is_match(pattern, &double, true) || regex::is_match(pattern, &single, true)
+}
+
+fn mcp_matches_input(pattern: &str, raw_input: &Value) -> bool {
+    if let Some((server, tool)) = mcp_server_and_tool(raw_input) {
+        return mcp_matches(pattern, server, tool);
+    }
+    if let Some(raw_name) = mcp_eager_tool_name(raw_input) {
+        if regex::is_match(pattern, raw_name, true) {
+            return true;
+        }
+        if !raw_name.starts_with("mcp__") {
+            let normalized = raw_name.replacen("mcp_", "mcp__", 1);
+            if regex::is_match(pattern, &normalized, true) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn run(options: &Options) -> Res<i32> {
@@ -491,8 +577,7 @@ fn adapt(options: &Options) -> Res<(Option<Value>, i32)> {
     }
     if options.host == "agy" && matches!(options.event.as_str(), "PreToolUse" | "PostToolUse") {
         if let Some(ref pattern) = options.mcp_matcher {
-            let matched = mcp_server_and_tool(&raw_input)
-                .is_some_and(|(server, tool)| mcp_matches(pattern, server, tool));
+            let matched = mcp_matches_input(pattern, &raw_input);
             if !matched {
                 let passthrough = if options.event == "PreToolUse" {
                     json!({"decision":"allow"})
@@ -532,7 +617,8 @@ fn adapt(options: &Options) -> Res<(Option<Value>, i32)> {
                 } else {
                     msg
                 };
-                return Ok((Some(post_tool_overwrite(&raw_input, feedback)), 0));
+                let _ = crate::agy::queue_post_feedback(&raw_input, feedback);
+                return Ok((Some(json!({})), 0));
             }
             "Stop" => {
                 let reason = if msg.is_empty() { "blocked by hook" } else { msg };
@@ -564,57 +650,15 @@ fn adapt(options: &Options) -> Res<(Option<Value>, i32)> {
     let parsed = serde_json::from_slice::<Value>(&result.stdout);
     if options.event == "PreToolUse" {
         // A Claude guard that allows exits 0 and prints nothing.
-        let mut output = if stdout.trim().is_empty() {
+        let output = if stdout.trim().is_empty() {
             json!({})
         } else {
             parsed?
         };
-        if !output.is_object() {
-            return Err(Error::new(1, "guard output must be a JSON object"));
-        }
-        let permission = &output["hookSpecificOutput"]["permissionDecision"];
-        let decision = permission.as_str().unwrap_or("");
-        if !permission.is_null() && !permission.is_string() {
-            return Err(Error::new(1, "guard permission decision must be a string"));
-        }
-        let blocked = decision == "ask" || decision == "deny" || output["decision"] == "block";
-        if blocked && options.host == "agy" {
-            return Ok((Some(deny("agy", reason(&output))), 0));
-        }
-        if decision == "ask" && options.host == "codex" {
-            output["hookSpecificOutput"]["permissionDecision"] = json!("deny");
-            if output["hookSpecificOutput"]["permissionDecisionReason"]
-                .as_str()
-                .is_none_or(str::is_empty)
-            {
-                output["hookSpecificOutput"]["permissionDecisionReason"] =
-                    json!("guard requested permission; Codex cannot safely prompt");
-            }
-            return Ok((Some(output), 0));
-        }
-        if !["", "allow", "deny"].contains(&decision) {
-            return Err(Error::new(1, "unknown guard permission decision"));
-        }
-        if options.host == "codex"
-            && decision.is_empty()
-            && output["hookSpecificOutput"].get("updatedInput").is_some()
-        {
-            output["hookSpecificOutput"]["permissionDecision"] = json!("allow");
-        }
-        if options.host == "agy" {
-            let updated = output["hookSpecificOutput"]
-                .get("updatedInput")
-                .or_else(|| output.get("updatedInput"))
-                .filter(|v| v.is_object());
-            output = match updated {
-                Some(updated) => json!({
-                    "decision": "allow",
-                    "overwrite": agy_overwrite(&raw_input, updated),
-                }),
-                None => json!({"decision":"allow"}),
-            };
-        }
-        return Ok((Some(output), 0));
+        return Ok((
+            Some(translate_pre_tool_output(&options.host, &raw_input, output)?),
+            0,
+        ));
     }
     if options.host == "codex" {
         // Non-tool hooks may legitimately print plain context instead of JSON.
@@ -626,7 +670,7 @@ fn adapt(options: &Options) -> Res<(Option<Value>, i32)> {
             if output.is_object() {
                 let feedback = post_tool_feedback(output);
                 if !feedback.is_empty() {
-                    return Ok((Some(post_tool_overwrite(&raw_input, &feedback)), 0));
+                    let _ = crate::agy::queue_post_feedback(&raw_input, &feedback);
                 }
             }
         }
@@ -1164,6 +1208,7 @@ mod tests {
         assert_eq!(edit["tool_input"]["file_path"], "/real/cwd/paper.tex");
         assert_eq!(edit["tool_input"]["old_string"], "old text");
         assert_eq!(edit["tool_input"]["new_string"], "new text");
+        assert_eq!(edit["tool_input"]["replace_all"], true);
 
         let multi = agy_input(
             &json!({
@@ -1184,8 +1229,8 @@ mod tests {
         assert_eq!(
             multi["tool_input"]["edits"],
             json!([
-                {"old_string": "a", "new_string": "b"},
-                {"old_string": "c", "new_string": "d"}
+                {"old_string": "a", "new_string": "b", "replace_all": true},
+                {"old_string": "c", "new_string": "d", "replace_all": true}
             ])
         );
 
@@ -1235,5 +1280,47 @@ mod tests {
         );
         assert_eq!(mcp["tool_name"], "mcp__figma__use_figma");
         assert_eq!(mcp["tool_input"], json!({"fileKey": "k", "code": "x()"}));
+
+        let eager_mcp = json!({
+            "toolCall": {
+                "name": "mcp__claude_ai_Figma__use_figma",
+                "args": {"fileKey": "k2", "code": "y()"}
+            }
+        });
+        assert!(mcp_matches_input("mcp__.*[Ff]igma.*__use_figma", &eager_mcp));
+        let eager_mapped = agy_input(&eager_mcp, "PreToolUse");
+        assert_eq!(eager_mapped["tool_name"], "mcp__claude_ai_Figma__use_figma");
+        assert_eq!(eager_mapped["tool_input"], json!({"fileKey": "k2", "code": "y()"}));
+    }
+
+    #[test]
+    fn pre_tool_ask_passthrough_on_agy_vs_deny_on_codex() {
+        let raw = json!({"toolCall": {"name": "run_command", "args": {"CommandLine": "git push"}}});
+        let ask_output = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": "confirm push"
+            }
+        });
+        let agy_res = translate_pre_tool_output("agy", &raw, ask_output.clone()).unwrap();
+        assert_eq!(agy_res, json!({"decision": "ask", "reason": "confirm push"}));
+
+        let codex_res = translate_pre_tool_output("codex", &raw, ask_output).unwrap();
+        assert_eq!(codex_res["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            codex_res["hookSpecificOutput"]["permissionDecisionReason"],
+            "confirm push"
+        );
+
+        let deny_output = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "hard block"
+            }
+        });
+        let agy_deny = translate_pre_tool_output("agy", &raw, deny_output).unwrap();
+        assert_eq!(agy_deny, json!({"decision": "deny", "reason": "hard block"}));
     }
 }

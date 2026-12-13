@@ -5,6 +5,7 @@ pub enum Cli {
     Sync(crate::sync::Options),
     HookAdapt(crate::hook_adapt::Options),
     AgyGate,
+    AgyPostDrain,
     Run(Run),
     Route(Route),
     Scorecard {
@@ -169,6 +170,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             Ok(Cli::Sync(options))
         }
         "agy-gate" => Ok(Cli::AgyGate),
+        "agy-post-drain" => Ok(Cli::AgyPostDrain),
         "hook-adapt" => {
             let (mut host, mut event, mut mcp_matcher) = (String::new(), String::new(), None);
             let mut command = Vec::new();

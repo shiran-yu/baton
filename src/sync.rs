@@ -127,6 +127,12 @@ pub fn run(home: &Path, options: &Options) -> Res<i32> {
             }
         }
     }
+    if options.hosts.iter().any(|host| host == "agy")
+        && !options.dry_run
+        && !crate::usage::user_home().as_os_str().is_empty()
+    {
+        crate::agy::install_global_hooks()?;
+    }
     let enabled_plugins = read_enabled_plugins(&plugins);
     let mut failed = false;
     let mut opencode_changed = false;
@@ -374,7 +380,7 @@ fn is_claude_only_lsp(source: &Path, skills: &[String]) -> bool {
     let has_agents = !markdown_files(&source.join("agents"))
         .unwrap_or_default()
         .is_empty();
-    let has_hooks = source.join("hooks/hooks.json").is_file();
+    let has_hooks = source.join("hooks/hooks.json").is_file() || source.join("hooks.json").is_file();
     let has_mcp = source.join(".mcp.json").is_file();
     let has_rules = source.join("AGENTS.md").is_file()
         || !markdown_files(&source.join("rules"))
@@ -775,7 +781,7 @@ impl Copilot {
 }
 
 // Bump when the staged layout changes: every plugin is then re-staged on the next sync.
-const CONVERTER: u64 = 3;
+const CONVERTER: u64 = 4;
 // opencode's staging; bumped when its output changes (3: the plugin-root note), so copies are restaged.
 const OPENCODE_CONVERTER: u64 = 3;
 // A referenced plugin-root entry larger than this stays behind (mo-academic-taste's corpus).
@@ -1030,6 +1036,190 @@ fn copy_tree(source: &Path, dest: &Path) -> Res<()> {
     }
     Ok(())
 }
+
+fn copy_tree_missing(source: &Path, dest: &Path) -> Res<()> {
+    if !source.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        if SKIPPED.iter().any(|s| entry.file_name() == *s) {
+            continue;
+        }
+        let target = dest.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree_missing(&entry.path(), &target)?;
+        } else if target.symlink_metadata().is_err() {
+            if kind.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(entry.path())?, target)?;
+            } else if kind.is_file() {
+                fs::copy(entry.path(), target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_without_skill_md(source: &Path, dest: &Path) -> Res<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        if fname == "SKILL.md" || SKIPPED.iter().any(|s| fname == *s) {
+            continue;
+        }
+        let target = dest.join(&fname);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree_missing(&entry.path(), &target)?;
+        } else if target.symlink_metadata().is_err() {
+            if kind.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(entry.path())?, target)?;
+            } else if kind.is_file() {
+                fs::copy(entry.path(), target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_nested_claude_hooks(dest: &Path) {
+    let nested_hooks = dest.join("hooks/hooks.json");
+    if nested_hooks.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&nested_hooks);
+        if dest
+            .join("hooks")
+            .read_dir()
+            .is_ok_and(|mut d| d.next().is_none())
+        {
+            let _ = fs::remove_dir(dest.join("hooks"));
+        }
+    }
+}
+
+fn collect_hook_text(source: &Path, command_text: &str) -> String {
+    let mut text = String::from(command_text);
+    text.push('\n');
+    let hooks_dir = source.join("hooks");
+    if let Ok(entries) = fs::read_dir(&hooks_dir) {
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if !path.is_file() || path.file_name().is_some_and(|n| n == "hooks.json") {
+                continue;
+            }
+            if fs::metadata(&path).is_ok_and(|m| m.len() <= 512 * 1024) {
+                if let Ok(content) = fs::read_to_string(&path) {
+                    text.push_str(&content);
+                    text.push('\n');
+                }
+            }
+        }
+    }
+    text
+}
+
+fn stage_hook_support(name: &str, source: &Path, dest: &Path, command_text: &str) -> Res<bool> {
+    if source.join("hooks").is_dir() {
+        copy_tree_missing(&source.join("hooks"), &dest.join("hooks"))?;
+    }
+    remove_nested_claude_hooks(dest);
+
+    for common_dir in ["scripts", "lib", "codex", "tools"] {
+        let src_dir = source.join(common_dir);
+        let dst_dir = dest.join(common_dir);
+        if src_dir.is_dir() && dst_dir.symlink_metadata().is_err() {
+            let measured = fs::canonicalize(&src_dir).unwrap_or_else(|_| src_dir.clone());
+            if size(&measured) <= RESOURCE_CAP {
+                copy_tree_missing(&src_dir, &dst_dir)?;
+            }
+        }
+    }
+
+    let hook_text = collect_hook_text(source, command_text);
+    let reserved = [
+        "skills",
+        "SKILL.md",
+        "plugin.json",
+        "hooks.json",
+        "mcp_config.json",
+        "commands",
+        "hooks",
+    ];
+    if let Ok(entries) = fs::read_dir(source) {
+        let mut names: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let entry_name = e.file_name().into_string().ok()?;
+                if entry_name.starts_with('.')
+                    || reserved.contains(&entry_name.as_str())
+                    || SKIPPED.contains(&entry_name.as_str())
+                {
+                    return None;
+                }
+                Some((entry_name, e.path()))
+            })
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (entry_name, src_entry) in names {
+            let dst_entry = dest.join(&entry_name);
+            if dst_entry.symlink_metadata().is_ok() {
+                continue;
+            }
+            let referenced = hook_text.contains(&format!("{entry_name}/"))
+                || hook_text.contains(&format!("'{entry_name}'"))
+                || hook_text.contains(&format!("\"{entry_name}\""))
+                || hook_text.contains(&format!("/{entry_name}"));
+            if !referenced {
+                continue;
+            }
+            let measured = fs::canonicalize(&src_entry).unwrap_or_else(|_| src_entry.clone());
+            if size(&measured) > RESOURCE_CAP {
+                continue;
+            }
+            if src_entry.is_dir() {
+                if src_entry.join("SKILL.md").is_file() {
+                    copy_dir_without_skill_md(&src_entry, &dst_entry)?;
+                } else {
+                    copy_tree_missing(&src_entry, &dst_entry)?;
+                }
+            } else if src_entry.is_file() {
+                fs::copy(&src_entry, &dst_entry)?;
+            }
+        }
+    }
+
+    let codex_manifest = source.join(".codex-plugin/plugin.json");
+    if codex_manifest.is_file()
+        && (name == "lean4" || hook_text.contains(".codex-plugin/plugin.json"))
+    {
+        let dst_manifest = dest.join(".codex-plugin/plugin.json");
+        if dst_manifest.symlink_metadata().is_err() {
+            fs::create_dir_all(dest.join(".codex-plugin"))?;
+            fs::copy(&codex_manifest, &dst_manifest)?;
+        }
+    }
+
+    // Confirm every ${CLAUDE_PLUGIN_ROOT}/<entry> referenced by hook commands exists in dest.
+    for prefix in ["${CLAUDE_PLUGIN_ROOT}/", "$CLAUDE_PLUGIN_ROOT/"] {
+        for (idx, _) in command_text.match_indices(prefix) {
+            let rest = &command_text[idx + prefix.len()..];
+            let top: String = rest
+                .chars()
+                .take_while(|c| !matches!(c, '/' | '"' | '\'' | '\\' | ' ' | '\t' | '\n' | ';'))
+                .collect();
+            if !top.is_empty() && source.join(&top).exists() && dest.join(&top).symlink_metadata().is_err() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
 fn markdown_files(dir: &Path) -> Res<Vec<PathBuf>> {
     if !dir.exists() {
         return Ok(Vec::new());
@@ -1069,7 +1259,16 @@ fn build_agy(
         .join(".gemini/config/plugins")
         .join(name);
     let notes = stage_skills(name, source, dest, skills, &installed)?;
+    // Strip any unconverted Claude hooks/hooks.json copied inside a root-skill folder (e.g. yu-writing-taste).
+    if let Ok(skill_dirs) = fs::read_dir(dest.join("skills")) {
+        for entry in skill_dirs.flatten() {
+            remove_nested_claude_hooks(&entry.path());
+        }
+    }
     copy_tree(&source.join("bin"), &dest.join("bin"))?;
+    if source.join("keyfob.json").is_file() && dest.join("keyfob.json").symlink_metadata().is_err() {
+        fs::copy(source.join("keyfob.json"), dest.join("keyfob.json"))?;
+    }
     if source.join("rules").is_dir() {
         copy_tree(&source.join("rules"), &dest.join("rules"))?;
     }
@@ -1139,26 +1338,40 @@ fn build_agy(
             &json!({"mcpServers":value["mcpServers"]}),
         )?;
     }
-    let hooks = source.join("hooks/hooks.json");
-    if hooks.is_file() {
-        let value: Value = paths::read_json(&hooks)?;
-        paths::write_json(
-            &dest.join("hooks.json"),
-            &convert_hooks(name, &value, source)?,
-        )?;
-        // Never leave an unconverted hooks/hooks.json beside the converted root hooks.json:
-        // agy plugin validate --strict warns that hooks/hooks.json is never loaded.
-        let nested_hooks = dest.join("hooks/hooks.json");
-        if nested_hooks.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&nested_hooks);
-            if dest
-                .join("hooks")
-                .read_dir()
-                .is_ok_and(|mut d| d.next().is_none())
-            {
-                let _ = fs::remove_dir(dest.join("hooks"));
-            }
+    let native_hooks = source.join("hooks.json");
+    let claude_hooks = source.join("hooks/hooks.json");
+    if native_hooks.is_file() {
+        let mut value: Value = paths::read_json(&native_hooks)?;
+        if value.as_object().is_some_and(|m| !m.is_empty()) {
+            let self_contained = stage_hook_support(name, source, dest, &value.to_string())?;
+            let hook_root = if self_contained {
+                installed.as_path()
+            } else {
+                source
+            };
+            replace_root_native(&mut value, &hook_root.to_string_lossy());
+            paths::write_json(&dest.join("hooks.json"), &value)?;
+        } else {
+            let _ = fs::remove_file(dest.join("hooks.json"));
+            remove_nested_claude_hooks(dest);
         }
+    } else if claude_hooks.is_file() {
+        let value: Value = paths::read_json(&claude_hooks)?;
+        if let Some(converted_installed) = convert_hooks(name, &value, &installed)? {
+            let self_contained = stage_hook_support(name, source, dest, &value.to_string())?;
+            let final_hooks = if self_contained {
+                converted_installed
+            } else {
+                convert_hooks(name, &value, source)?.unwrap()
+            };
+            paths::write_json(&dest.join("hooks.json"), &final_hooks)?;
+        } else {
+            // Never emit an empty `{"<name>":{}}` hooks.json when zero events convert.
+            let _ = fs::remove_file(dest.join("hooks.json"));
+            remove_nested_claude_hooks(dest);
+        }
+    } else {
+        remove_nested_claude_hooks(dest);
     }
     // Ok(())
     Ok(notes)
@@ -1481,6 +1694,28 @@ fn replace_root(value: &mut Value, root: &str) {
     }
 }
 
+fn replace_root_native(value: &mut Value, root: &str) {
+    match value {
+        Value::String(s) => {
+            *s = s
+                .replace("${CLAUDE_PLUGIN_ROOT}", root)
+                .replace("$CLAUDE_PLUGIN_ROOT", root)
+                .replace("${PLUGIN_ROOT}", root)
+        }
+        Value::Array(values) => {
+            for v in values {
+                replace_root_native(v, root);
+            }
+        }
+        Value::Object(values) => {
+            for v in values.values_mut() {
+                replace_root_native(v, root);
+            }
+        }
+        _ => {}
+    }
+}
+
 // Preserve frontmatter fields and their continuation lines without introducing a
 // general YAML parser. Only the Claude scalar/list fields we translate are read.
 fn frontmatter(text: &str, name: Option<&str>, agent: bool) -> String {
@@ -1610,9 +1845,10 @@ fn split_matcher_alternatives(matcher: &str) -> Vec<&str> {
 }
 
 fn wrap_hook_handlers(
+    name: &str,
     hooks: &[Value],
     claude_event: &str,
-    source: &Path,
+    hook_root: &Path,
     mcp_matcher: Option<&str>,
 ) -> Res<Vec<Value>> {
     let exe = quote(&std::env::current_exe()?.to_string_lossy());
@@ -1622,9 +1858,16 @@ fn wrap_hook_handlers(
             .as_str()
             .ok_or_else(|| Error::new(1, "cannot adapt a non-command hook"))?;
         let mut handler = handler.clone();
-        let command = command
-            .replace("${CLAUDE_PLUGIN_ROOT}", &source.to_string_lossy())
-            .replace("$CLAUDE_PLUGIN_ROOT", &source.to_string_lossy());
+        let mut command = command
+            .replace("${CLAUDE_PLUGIN_ROOT}", &hook_root.to_string_lossy())
+            .replace("$CLAUDE_PLUGIN_ROOT", &hook_root.to_string_lossy());
+        if name == "lean4"
+            && claude_event == "SessionStart"
+            && command.contains("bootstrap.sh")
+            && !command.contains("--host")
+        {
+            command.push_str(" --host codex");
+        }
         let mcp_flag = match mcp_matcher {
             Some(pattern) => format!(" --mcp-matcher {}", quote(pattern)),
             None => String::new(),
@@ -1663,7 +1906,7 @@ fn order_agy_tools(mapped: &mut Vec<&str>) {
     *mapped = ordered;
 }
 
-fn convert_hooks(name: &str, input: &Value, source: &Path) -> Res<Value> {
+fn convert_hooks(name: &str, input: &Value, hook_root: &Path) -> Res<Option<Value>> {
     let mut events = serde_json::Map::new();
     for (claude, agy) in [
         ("SessionStart", "SessionStart"),
@@ -1684,7 +1927,7 @@ fn convert_hooks(name: &str, input: &Value, source: &Path) -> Res<Value> {
             if tool_event {
                 let matcher = group["matcher"].as_str().unwrap_or("");
                 if matcher.is_empty() || matcher == "*" {
-                    let handlers = wrap_hook_handlers(hooks, claude, source, None)?;
+                    let handlers = wrap_hook_handlers(name, hooks, claude, hook_root, None)?;
                     output.push(json!({"matcher": matcher, "hooks": handlers}));
                 } else {
                     let mut regular: Vec<&str> = Vec::new();
@@ -1703,22 +1946,28 @@ fn convert_hooks(name: &str, input: &Value, source: &Path) -> Res<Value> {
                     }
                     order_agy_tools(&mut regular);
                     if !regular.is_empty() {
-                        let handlers = wrap_hook_handlers(hooks, claude, source, None)?;
+                        let handlers = wrap_hook_handlers(name, hooks, claude, hook_root, None)?;
                         output.push(json!({"matcher": regular.join("|"), "hooks": handlers}));
                     }
                     if !mcp_tokens.is_empty() {
                         let mcp_regex = mcp_tokens.join("|");
                         let handlers =
-                            wrap_hook_handlers(hooks, claude, source, Some(&mcp_regex))?;
-                        output.push(json!({"matcher": "call_mcp_tool", "hooks": handlers}));
+                            wrap_hook_handlers(name, hooks, claude, hook_root, Some(&mcp_regex))?;
+                        output.push(json!({"matcher": "call_mcp_tool|mcp_.*", "hooks": handlers}));
                     }
                 }
             } else {
-                let handlers = wrap_hook_handlers(hooks, claude, source, None)?;
+                let handlers = wrap_hook_handlers(name, hooks, claude, hook_root, None)?;
                 output.extend(handlers);
             }
         }
-        events.insert(agy.into(), json!(output));
+        if !output.is_empty() {
+            events.insert(agy.into(), json!(output));
+        }
     }
-    Ok(json!({name:events}))
+    if events.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(json!({name: events})))
+    }
 }
