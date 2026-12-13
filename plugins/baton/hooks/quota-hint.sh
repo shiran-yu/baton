@@ -1,6 +1,6 @@
 #!/bin/sh
 # UserPromptSubmit: one line of worker quota, so the delegate-or-not choice is made with the numbers in view.
-baton="${CLAUDE_PLUGIN_ROOT:-$HOME/.local/share/baton}/bin/baton"
+baton="${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-$HOME/.local/share/baton}}/bin/baton"
 # Cache only: instant, silent when baton or its cache is missing. baton picks the worker to name.
 line=$("$baton" statusline hint 2>/dev/null)
 # Refresh a cache older than five minutes for the next prompt (~1.5 s), detached so this prompt never waits.

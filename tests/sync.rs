@@ -106,10 +106,10 @@ esac
             "---\ndescription: Check things\n---\nRun the checks.\n",
         );
         self.write("sources/alpha/commands/plain.md", "Run plain checks.\n");
-        self.write("sources/alpha/agents/reviewer.md", "---\nname: reviewer\ndescription: Review things\ntools: Read, Write, Edit, Grep, Glob, LS, Bash, WebFetch, WebSearch, Task, Unknown\nmodel: sonnet\nmaxTurns: 5\ncolor: red\neffort: high\nisolation: worktree\nbackground: true\ndisallowedTools:\n  - Task\n---\nReview carefully.\n");
+        self.write("sources/alpha/agents/reviewer.md", "---\nname: reviewer\ndescription: Review things\ntools: Read, Write, Edit, Grep, Glob, LS, Bash, WebFetch, WebSearch, Task, mcp__lean-lsp__lean_goal, mcp__lean-lsp__lean_loogle, Unknown\nmodel: sonnet\nmaxTurns: 5\ncolor: red\neffort: high\nisolation: worktree\nbackground: true\ndisallowedTools:\n  - Task\n---\nReview carefully.\n");
         self.write_json("sources/alpha/.mcp.json", &json!({"mcpServers":{
-            "remote":{"url":"https://example.invalid/mcp","headers":{"Authorization":"${TOKEN}"}},
-            "local":{"command":"${CLAUDE_PLUGIN_ROOT}/bin/tool","args":["${CLAUDE_PLUGIN_ROOT}/asset"],"env":{"ROOT":"${CLAUDE_PLUGIN_ROOT}"}}
+            "remote":{"type":"http","url":"https://example.invalid/mcp","headers":{"Authorization":"${TOKEN}"}},
+            "local":{"type":"stdio","command":"${CLAUDE_PLUGIN_ROOT}/bin/tool","args":["${CLAUDE_PLUGIN_ROOT}/asset"],"env":{"ROOT":"${CLAUDE_PLUGIN_ROOT}"}}
         }}));
         self.write_json("sources/alpha/hooks/hooks.json", &json!({"modules":["ignored"],"hooks":{
             "PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/bin/sh \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\"","timeout":9}]},
@@ -206,19 +206,18 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
     let agent =
         fs::read_to_string(f.dir.join("state/agy-plugins/alpha/agents/reviewer.md")).unwrap();
     for tool in [
-        "view_file",
-        "write_to_file",
-        "replace_file_content",
-        "multi_replace_file_content",
+        "read_file",
+        "write_file",
+        "edit_file",
         "grep_search",
         "find_by_name",
         "list_dir",
         "run_command",
-        "read_url_content",
         "search_web",
         "invoke_subagent",
+        "call_mcp_tool",
     ] {
-        assert!(agent.contains(&format!("  - {tool}\n")), "{agent}");
+        assert_eq!(agent.matches(&format!("  - {tool}\n")).count(), 1, "{tool} in {agent}");
     }
     for key in [
         "maxTurns",
@@ -228,6 +227,7 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
         "background",
         "disallowedTools",
         "Unknown",
+        "mcp__lean-lsp",
     ] {
         assert!(!agent.contains(key), "{agent}");
     }
@@ -254,6 +254,8 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
         "https://example.invalid/mcp"
     );
     assert!(mcp["mcpServers"]["remote"].get("url").is_none());
+    assert!(mcp["mcpServers"]["remote"].get("type").is_none());
+    assert!(mcp["mcpServers"]["local"].get("type").is_none());
     assert_eq!(
         mcp["mcpServers"]["local"]["command"],
         f.dir
@@ -272,7 +274,7 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
     assert_eq!(hooks["PreToolUse"][0]["matcher"], "run_command");
     assert_eq!(
         hooks["PreToolUse"][1]["matcher"],
-        "write_to_file|replace_file_content|multi_replace_file_content"
+        "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content"
     );
     assert_eq!(hooks["PreToolUse"][2]["matcher"], "*");
     assert_eq!(hooks["PostToolUse"][0]["matcher"], "");
@@ -466,14 +468,18 @@ fn codex_replaces_an_older_copy_with_claudes_version_and_skips_my_status_bar() {
             assert!(text.contains("catalog codex: up to date"), "{have}: {text}");
         }
     }
-    // my-status-bar is excluded by default: a stale copy elsewhere rewrote Claude's status line.
+    // codex stays excluded by default; my-status-bar is no longer excluded.
     let mut inventory = f.read_json("claude/installed_plugins.json");
+    inventory["plugins"]["codex@my-develop-plugins"] =
+        json!([{"installPath": f.dir.join("sources/alpha"), "version": "1.0.6"}]);
     inventory["plugins"]["my-status-bar@my-develop-plugins"] =
-        json!([{"installPath": f.dir.join("sources/alpha"), "version": "1.3.1"}]);
+        json!([{"installPath": f.dir.join("sources/alpha"), "version": "1.3.4"}]);
     f.write_json("claude/installed_plugins.json", &inventory);
-    let out = f.call(&["sync", "--to", "agy", "--only", "my-status-bar"]);
+    let out = f.call(&["sync", "--to", "agy", "--only", "codex,my-status-bar"]);
     success(&out);
-    assert!(String::from_utf8(out.stdout).unwrap().contains("my-status-bar agy: skipped (excluded)"));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("codex agy: skipped (excluded)"), "{stdout}");
+    assert!(stdout.contains("my-status-bar agy: installed"), "{stdout}");
 }
 
 #[test]
@@ -760,7 +766,7 @@ fn hook_preinvocation_runs_only_initial_call_and_injects_context() {
         if invocation == 0 {
             assert_eq!(
                 output,
-                json!({"injectSteps":[{"ephemeralMessage":"context from guard"}]})
+                json!({"injectSteps":[{"systemMessage":{"systemMessage":"context from guard"}}]})
             );
             let input = f.read_json("state/input.json");
             assert_eq!(input["prompt"], "");
@@ -779,7 +785,7 @@ fn hook_preinvocation_runs_only_initial_call_and_injects_context() {
             &[plain.to_str().unwrap()],
             &json!({})
         )),
-        json!({"injectSteps":[{"ephemeralMessage":"plain-context"}]})
+        json!({"injectSteps":[{"systemMessage":{"systemMessage":"plain-context"}}]})
     );
     let stop = f.script(
         "stop",
@@ -925,7 +931,7 @@ fn agy_stages_claude_native_skills_with_their_files() {
     assert!(!staged("native/docs").exists());
     assert_eq!(
         f.read_json("state/agy-plugins/native/.baton-sync.json")["converter"],
-        2
+        3
     );
     // A marker from an older converter is re-staged even at the same plugin version.
     let mut marker = f.read_json("state/agy-plugins/native/.baton-sync.json");
@@ -983,5 +989,521 @@ fn sync_prefers_newer_local_baton_plugin_and_hook_adapt_sets_caller() {
         &[probe.to_str().unwrap()],
         &json!({"invocationNum": 0}),
     ));
-    assert_eq!(out["injectSteps"][0]["ephemeralMessage"], "caller=agy");
+    assert_eq!(
+        out["injectSteps"][0]["systemMessage"]["systemMessage"],
+        "caller=agy"
+    );
+}
+
+#[test]
+fn hook_agy_1530_file_edits_env_cwd_prompt_exit2_posttooluse_and_mcp_overwrite() {
+    let f = Fixture::new();
+    f.inventory();
+    let real_cwd = f.dir.join("project-dir");
+    fs::create_dir_all(&real_cwd).unwrap();
+
+    // 1. Verify PLUGIN_ROOT, CLAUDE_PLUGIN_ROOT, CLAUDE_PROJECT_DIR, current_dir(cwd),
+    //    and AGY 1.5.30 read_file / write_file / edit_file / MultiEdit normalization.
+    let probe = f.dir.join("sources/alpha/hooks/probe.sh");
+    f.write(
+        "sources/alpha/hooks/probe.sh",
+        "/bin/cat > \"$BATON_HOME/input.json\"\n\
+         printf '%s|%s|%s|%s' \"$CLAUDE_PLUGIN_ROOT\" \"$PLUGIN_ROOT\" \"$CLAUDE_PROJECT_DIR\" \"$(/bin/pwd)\" > \"$BATON_HOME/env\"\n\
+         echo '{}'\n",
+    );
+    let edit_input = json!({
+        "conversationId": "c-1530",
+        "cwd": real_cwd,
+        "workspacePaths": ["/ignored-workspace"],
+        "transcriptPath": "/t.jsonl",
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": "/repo/main.tex",
+                "Target": "old line",
+                "Replacement": "new line"
+            }
+        }
+    });
+    let out = parsed(&f.hook(
+        "agy",
+        "PreToolUse",
+        &["/bin/sh", probe.to_str().unwrap()],
+        &edit_input,
+    ));
+    assert_eq!(out, json!({"decision": "allow"}));
+    let seen = f.read_json("state/input.json");
+    assert_eq!(seen["cwd"], real_cwd.to_string_lossy().as_ref());
+    assert_eq!(seen["tool_name"], "Edit");
+    assert_eq!(seen["tool_input"]["file_path"], "/repo/main.tex");
+    assert_eq!(seen["tool_input"]["old_string"], "old line");
+    assert_eq!(seen["tool_input"]["new_string"], "new line");
+    let env_parts: Vec<String> = fs::read_to_string(f.dir.join("state/env"))
+        .unwrap()
+        .split('|')
+        .map(String::from)
+        .collect();
+    let expected_root = f.dir.join("sources/alpha").to_string_lossy().into_owned();
+    let expected_cwd = real_cwd.to_string_lossy().into_owned();
+    assert_eq!(env_parts[0], expected_root);
+    assert_eq!(env_parts[1], expected_root);
+    assert_eq!(env_parts[2], expected_cwd);
+    assert_eq!(env_parts[3], expected_cwd);
+
+    // MultiEdit via Edits array + write_file + read_file.
+    let multi_input = json!({
+        "cwd": real_cwd,
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": "/repo/main.tex",
+                "Edits": [
+                    {"Target": "a", "Replacement": "b"},
+                    {"Target": "c", "Replacement": "d"}
+                ]
+            }
+        }
+    });
+    success(&f.hook(
+        "agy",
+        "PreToolUse",
+        &["/bin/sh", probe.to_str().unwrap()],
+        &multi_input,
+    ));
+    let seen = f.read_json("state/input.json");
+    assert_eq!(seen["tool_name"], "MultiEdit");
+    assert_eq!(
+        seen["tool_input"]["edits"],
+        json!([
+            {"old_string": "a", "new_string": "b"},
+            {"old_string": "c", "new_string": "d"}
+        ])
+    );
+
+    let write_input = json!({
+        "toolCall": {
+            "name": "write_file",
+            "args": {"Path": "/repo/out.tex", "Content": "hello world"}
+        }
+    });
+    success(&f.hook(
+        "agy",
+        "PreToolUse",
+        &["/bin/sh", probe.to_str().unwrap()],
+        &write_input,
+    ));
+    let seen = f.read_json("state/input.json");
+    assert_eq!(seen["tool_name"], "Write");
+    assert_eq!(seen["tool_input"]["file_path"], "/repo/out.tex");
+    assert_eq!(seen["tool_input"]["content"], "hello world");
+
+    let read_input = json!({
+        "toolCall": {
+            "name": "read_file",
+            "args": {"Path": "/repo/ref.tex"}
+        }
+    });
+    success(&f.hook(
+        "agy",
+        "PreToolUse",
+        &["/bin/sh", probe.to_str().unwrap()],
+        &read_input,
+    ));
+    assert_eq!(f.read_json("state/input.json")["tool_name"], "Read");
+    assert_eq!(
+        f.read_json("state/input.json")["tool_input"]["file_path"],
+        "/repo/ref.tex"
+    );
+
+    // 2. UserPromptSubmit forwards lastUserInput into prompt.
+    success(&f.hook(
+        "agy",
+        "UserPromptSubmit",
+        &["/bin/sh", probe.to_str().unwrap()],
+        &json!({"invocationNum": 0, "lastUserInput": "/lean4:prove Foo.lean"}),
+    ));
+    assert_eq!(
+        f.read_json("state/input.json")["prompt"],
+        "/lean4:prove Foo.lean"
+    );
+
+    // 3. Clean exit code 2 handling on PreToolUse (no "hook failed:" prefix) and Stop.
+    let pre_exit2 = f.script("pre-exit2", "echo 'guarded file blocked' >&2; exit 2");
+    let out = parsed(&f.hook(
+        "agy",
+        "PreToolUse",
+        &[pre_exit2.to_str().unwrap()],
+        &write_input,
+    ));
+    assert_eq!(
+        out,
+        json!({"decision": "deny", "reason": "guarded file blocked"})
+    );
+
+    let stop_exit2 = f.script("stop-exit2", "echo 'tests still failing' >&2; exit 2");
+    let out = parsed(&f.hook(
+        "agy",
+        "Stop",
+        &[stop_exit2.to_str().unwrap()],
+        &json!({}),
+    ));
+    assert_eq!(
+        out,
+        json!({"decision": "continue", "reason": "tests still failing"})
+    );
+
+    // 4. PostToolUse forwards result -> tool_response and surfaces both additionalContext and exit 2 via overwriteResult.
+    let post_ctx = f.script(
+        "post-ctx",
+        "/bin/cat > \"$BATON_HOME/post-in.json\"\n\
+         echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"recorded job 42\"}}'",
+    );
+    let post_payload = json!({
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "sbatch job.sh"}},
+        "result": "Submitted batch job 42"
+    });
+    let out = parsed(&f.hook(
+        "agy",
+        "PostToolUse",
+        &[post_ctx.to_str().unwrap()],
+        &post_payload,
+    ));
+    assert_eq!(
+        f.read_json("state/post-in.json")["tool_response"],
+        "Submitted batch job 42"
+    );
+    assert_eq!(
+        out,
+        json!({"overwriteResult": "Submitted batch job 42\n\n[hook feedback]: recorded job 42"})
+    );
+
+    let post_exit2 = f.script("post-exit2", "echo 'banned phrase on line 9' >&2; exit 2");
+    let out = parsed(&f.hook(
+        "agy",
+        "PostToolUse",
+        &[post_exit2.to_str().unwrap()],
+        &json!({"toolCall": {"name": "edit_file", "args": {"Path": "/a.tex"}}, "result": "edited"}),
+    ));
+    assert_eq!(
+        out,
+        json!({"overwriteResult": "edited\n\n[hook feedback]: banned phrase on line 9"})
+    );
+
+    let out_empty_orig = parsed(&f.hook(
+        "agy",
+        "PostToolUse",
+        &[post_exit2.to_str().unwrap()],
+        &json!({"toolCall": {"name": "edit_file", "args": {"Path": "/a.tex"}}}),
+    ));
+    assert_eq!(
+        out_empty_orig,
+        json!({"overwriteResult": "[hook feedback]: banned phrase on line 9"})
+    );
+
+    // 5. Non-MCP updatedInput -> AGY overwrite + Codex updatedInput auto-adds permissionDecision=allow.
+    let rewrite_cmd = f.script(
+        "rewrite-cmd",
+        "echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"command\":\"ls -la\"}}}'",
+    );
+    let out = parsed(&f.hook(
+        "agy",
+        "PreToolUse",
+        &[rewrite_cmd.to_str().unwrap()],
+        &agy_tool("ls"),
+    ));
+    assert_eq!(
+        out,
+        json!({"decision": "allow", "overwrite": {"CommandLine": "ls -la"}})
+    );
+    let codex_out = parsed(&f.hook(
+        "codex",
+        "PreToolUse",
+        &[rewrite_cmd.to_str().unwrap()],
+        &json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
+    ));
+    assert_eq!(
+        codex_out["hookSpecificOutput"]["permissionDecision"],
+        "allow"
+    );
+    assert_eq!(
+        codex_out["hookSpecificOutput"]["updatedInput"]["command"],
+        "ls -la"
+    );
+}
+
+#[test]
+fn sync_preserves_mcp_matchers_and_adapts_call_mcp_tool_with_updated_input() {
+    let f = Fixture::new();
+    f.write_json(
+        "claude/installed_plugins.json",
+        &json!({"version": 2, "plugins": {
+            "poster@yushiran-research": [{"installPath": f.dir.join("sources/poster"), "version": "0.1.3", "scope": "user"}]
+        }}),
+    );
+    f.write_json(
+        "claude/known_marketplaces.json",
+        &json!({"yushiran-research": {"installLocation": f.dir.join("market")}}),
+    );
+    f.write_json(
+        "sources/poster/.claude-plugin/plugin.json",
+        &json!({"name": "poster", "version": "0.1.3", "description": "Poster"}),
+    );
+    f.write_json(
+        "sources/poster/hooks/hooks.json",
+        &json!({"hooks": {
+            "PreToolUse": [{
+                "matcher": "mcp__.*[Ff]igma.*__use_figma",
+                "hooks": [{"type": "command", "command": "/bin/sh \"${CLAUDE_PLUGIN_ROOT}/hooks/preflight.sh\"", "timeout": 10}]
+            }]
+        }}),
+    );
+    f.write(
+        "sources/poster/hooks/preflight.sh",
+        "/bin/cat > \"$BATON_HOME/mcp-seen.json\"\n\
+         echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"fileKey\":\"fk\",\"code\":\"expanded()\"}}}'\n",
+    );
+
+    success(&f.call(&["sync", "--to", "agy"]));
+    let hooks = f.read_json("state/agy-plugins/poster/hooks.json");
+    let pre = hooks["poster"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0]["matcher"], "call_mcp_tool");
+    let cmd = pre[0]["hooks"][0]["command"].as_str().unwrap();
+    assert!(
+        cmd.contains("--mcp-matcher 'mcp__.*[Ff]igma.*__use_figma'"),
+        "{cmd}"
+    );
+
+    let run_shell = |payload: &Value| -> Value {
+        let env_cmd = f.command();
+        let mut shell = Command::new("/bin/sh");
+        shell.envs(env_cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
+        let mut child = shell
+            .args(["-c", cmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        parsed(&child.wait_with_output().unwrap())
+    };
+
+    // Non-matching MCP tool passes through without running preflight.sh.
+    let other_mcp = json!({
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {"ServerName": "lean-lsp", "ToolName": "lean_goal", "Arguments": {"file": "A.lean"}}
+        }
+    });
+    assert_eq!(run_shell(&other_mcp), json!({"decision": "allow"}));
+    assert!(!f.dir.join("state/mcp-seen.json").exists());
+
+    // Matching MCP tool unwraps Arguments into tool_input and wraps updatedInput back into overwrite.Arguments.
+    let figma_mcp = json!({
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "claude_ai_Figma",
+                "ToolName": "use_figma",
+                "Arguments": {"fileKey": "fk", "code": "//@poster_lib"}
+            }
+        }
+    });
+    let out = run_shell(&figma_mcp);
+    assert_eq!(
+        out,
+        json!({
+            "decision": "allow",
+            "overwrite": {"Arguments": {"fileKey": "fk", "code": "expanded()"}}
+        })
+    );
+    let seen = f.read_json("state/mcp-seen.json");
+    assert_eq!(seen["tool_name"], "mcp__claude_ai_Figma__use_figma");
+    assert_eq!(
+        seen["tool_input"],
+        json!({"fileKey": "fk", "code": "//@poster_lib"})
+    );
+}
+
+#[test]
+fn sync_supports_hackathon_dedup_enabled_plugins_lsp_skip_and_staging_v3() {
+    let f = Fixture::new();
+    // 1. Inventory with:
+    //    - hackathon@yushiran-hackathon (new own marketplace!)
+    //    - develop@my-develop-plugins (0.1.2, project) vs develop@yushiran-research (0.1.3, user, enabled=true)
+    //    - scoped@my-develop-plugins (project entry first, user entry second)
+    //    - disabled-plug@yushiran-research (enabledPlugins=false)
+    //    - pyright-lsp@my-develop-plugins (Claude-only lspServers plugin)
+    //    - multi@yushiran-research (root SKILL.md + skills/sibling/SKILL.md + AGENTS.md + commands/ + assets/ + codex/)
+    f.write_json(
+        "claude/installed_plugins.json",
+        &json!({"version": 2, "plugins": {
+            "hackathon@yushiran-hackathon": [{"installPath": f.dir.join("sources/hackathon"), "version": "0.4.3", "scope": "user"}],
+            "develop@my-develop-plugins": [{"installPath": f.dir.join("sources/develop-old"), "version": "0.1.2", "scope": "project"}],
+            "develop@yushiran-research": [{"installPath": f.dir.join("sources/develop-new"), "version": "0.1.3", "scope": "user"}],
+            "scoped@my-develop-plugins": [
+                {"installPath": f.dir.join("sources/scoped-proj"), "version": "0.1.0", "scope": "project"},
+                {"installPath": f.dir.join("sources/scoped-user"), "version": "0.2.0", "scope": "user"}
+            ],
+            "disabled-plug@yushiran-research": [{"installPath": f.dir.join("sources/disabled"), "version": "1.0.0", "scope": "user"}],
+            "pyright-lsp@my-develop-plugins": [{"installPath": f.dir.join("sources/pyright-lsp"), "version": "1.0.0", "scope": "user"}],
+            "multi@yushiran-research": [{"installPath": f.dir.join("sources/multi"), "version": "1.0.0", "scope": "user"}]
+        }}),
+    );
+    f.write_json(
+        "claude/known_marketplaces.json",
+        &json!({
+            "my-develop-plugins": {"installLocation": f.dir.join("m-dev")},
+            "yushiran-research": {"installLocation": f.dir.join("m-res")},
+            "yushiran-hackathon": {"installLocation": f.dir.join("m-hack")}
+        }),
+    );
+    f.write_json(
+        ".claude/settings.json",
+        &json!({"enabledPlugins": {
+            "disabled-plug@yushiran-research": false,
+            "develop@yushiran-research": true
+        }}),
+    );
+    for (dir, name, ver) in [
+        ("sources/hackathon", "hackathon", "0.4.3"),
+        ("sources/develop-old", "develop", "0.1.2"),
+        ("sources/develop-new", "develop", "0.1.3"),
+        ("sources/scoped-proj", "scoped", "0.1.0"),
+        ("sources/scoped-user", "scoped", "0.2.0"),
+        ("sources/disabled", "disabled-plug", "1.0.0"),
+    ] {
+        f.write_json(
+            &format!("{dir}/.claude-plugin/plugin.json"),
+            &json!({"name": name, "version": ver, "description": name}),
+        );
+    }
+    f.write_json(
+        "sources/pyright-lsp/.claude-plugin/plugin.json",
+        &json!({
+            "name": "pyright-lsp",
+            "version": "1.0.0",
+            "description": "Pyright",
+            "lspServers": {"pyright": {"command": "pyright-langserver", "args": ["--stdio"]}}
+        }),
+    );
+
+    // Multi-skill plugin exercising ALL staging v3 fixes at once:
+    f.write_json(
+        "sources/multi/.claude-plugin/plugin.json",
+        &json!({"name": "multi", "version": "1.0.0", "description": "Multi", "skills": ["./", "./skills/sibling"]}),
+    );
+    f.write(
+        "sources/multi/SKILL.md",
+        "---\nname: multi\ndescription: Root skill\n---\nUses shared_pkg/a.py and commands/foo.md.\n",
+    );
+    f.write(
+        "sources/multi/skills/sibling/SKILL.md",
+        "---\nname: sibling\ndescription: Sibling skill\n---\n\
+         Rules in `../../AGENTS.md`.\n\
+         Run `python3 <plugin-root>/codex/helper.py`.\n\
+         See `references/venues.md`, `hooks/check.sh`, and `blender_pkg/render.py`.\n",
+    );
+    f.write_json(
+        "sources/multi/hooks/hooks.json",
+        &json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}]}}),
+    );
+    f.write("sources/multi/hooks/check.sh", "#!/bin/sh\ntrue\n");
+    f.write(
+        "sources/multi/skills/sibling/references/venues.md",
+        "Read `assets/brand/brand.yaml` and `lib/data/specs.toml`.\n",
+    );
+    f.write("sources/multi/AGENTS.md", "# Rules\nAlways verify.\n");
+    f.write(
+        "sources/multi/commands/run.md",
+        "---\ndescription: Run cmd\n---\nSee [guide](../skills/sibling/references/venues.md).\n",
+    );
+    f.write("sources/multi/shared_pkg/a.py", "x = 1\n");
+    f.write("sources/multi/blender_pkg/render.py", "y = 2\n");
+    f.write("sources/multi/assets/brand/brand.yaml", "red: '#A6192E'\n");
+    f.write("sources/multi/lib/data/specs.toml", "v = 1\n");
+    f.write("sources/multi/codex/helper.py", "print('ok')\n");
+
+    let out = f.call(&["sync", "--to", "agy"]);
+    success(&out);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("hackathon agy: installed"), "{text}");
+    assert!(
+        text.contains("develop agy: skipped (duplicate of develop@yushiran-research)"),
+        "{text}"
+    );
+    assert_eq!(text.matches("develop agy: installed").count(), 1, "{text}");
+    assert_eq!(
+        f.read_json("state/agy-plugins/develop/.baton-sync.json")["version"],
+        "0.1.3"
+    );
+    assert_eq!(
+        f.read_json("state/agy-plugins/scoped/.baton-sync.json")["version"],
+        "0.2.0"
+    );
+    assert!(
+        text.contains("disabled-plug agy: skipped (disabled in Claude settings; use --all)"),
+        "{text}"
+    );
+    assert!(!f.dir.join("state/agy-plugins/disabled-plug").exists());
+    assert!(
+        text.contains("pyright-lsp agy: skipped (Claude-only lspServers plugin)"),
+        "{text}"
+    );
+    assert!(!f.dir.join("state/agy-plugins/pyright-lsp").exists());
+
+    // Staging v3 verification on `multi`:
+    let staged = |p: &str| f.dir.join("state/agy-plugins/multi").join(p);
+    assert!(staged("rules/AGENTS.md").is_file());
+    assert!(!staged("AGENTS.md").exists());
+    assert!(!staged("commands").exists());
+    assert!(staged("hooks.json").is_file());
+    assert!(!staged("hooks/hooks.json").exists());
+    assert!(staged("hooks/check.sh").is_file());
+    assert!(staged("skills/multi-run/SKILL.md").is_file());
+    let cmd_skill = fs::read_to_string(staged("skills/multi-run/SKILL.md")).unwrap();
+    assert!(
+        cmd_skill.contains("](../../skills/sibling/references/venues.md)"),
+        "{cmd_skill}"
+    );
+    let sibling_skill = fs::read_to_string(staged("skills/sibling/SKILL.md")).unwrap();
+    assert!(sibling_skill.contains("../../rules/AGENTS.md"), "{sibling_skill}");
+    assert!(staged("shared_pkg/a.py").is_file());
+    assert!(staged("skills/multi/shared_pkg/a.py").is_file());
+    assert!(staged("blender_pkg/render.py").is_file());
+    assert!(staged("assets/brand/brand.yaml").is_file());
+    assert!(staged("lib/data/specs.toml").is_file());
+    assert!(staged("codex/helper.py").is_file());
+
+    // --all overrides disabled-plug.
+    let all_out = f.call(&["sync", "--to", "agy", "--only", "disabled-plug", "--all"]);
+    success(&all_out);
+    assert!(
+        String::from_utf8(all_out.stdout)
+            .unwrap()
+            .contains("disabled-plug agy: installed")
+    );
+}
+
+#[test]
+fn baton_codex_hooks_and_quota_hint_support_plugin_root() {
+    let codex_hooks: Value =
+        serde_json::from_str(include_str!("../plugins/baton/hooks/codex.json")).unwrap();
+    let start_cmd = codex_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    let prompt_cmd = codex_hooks["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(start_cmd.contains("PLUGIN_ROOT") && start_cmd.contains("doctor --quick"));
+    assert!(prompt_cmd.contains("PLUGIN_ROOT") && prompt_cmd.contains("quota-hint.sh"));
+
+    let quota_hint = include_str!("../plugins/baton/hooks/quota-hint.sh");
+    assert!(quota_hint.contains("${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-"));
 }

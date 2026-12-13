@@ -134,6 +134,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                 match flag.as_str() {
                     "--dry-run" => options.dry_run = true,
                     "--include-trading" => options.include_trading = true,
+                    "--all" => options.all = true,
                     "--only" => {
                         options.only = value(&mut args, &flag)?
                             .split(',')
@@ -169,12 +170,13 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
         }
         "agy-gate" => Ok(Cli::AgyGate),
         "hook-adapt" => {
-            let (mut host, mut event) = (String::new(), String::new());
+            let (mut host, mut event, mut mcp_matcher) = (String::new(), String::new(), None);
             let mut command = Vec::new();
             while let Some(flag) = args.next() {
                 match flag.as_str() {
                     "--from" => host = value(&mut args, &flag)?,
                     "--event" => event = value(&mut args, &flag)?,
+                    "--mcp-matcher" => mcp_matcher = Some(value(&mut args, &flag)?),
                     "--" => {
                         command.extend(args);
                         break;
@@ -184,11 +186,12 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             }
             if !["agy", "codex"].contains(&host.as_str()) || event.is_empty() || command.is_empty()
             {
-                return Err(Error::usage("usage: baton hook-adapt --from <agy|codex> --event <ClaudeEvent> -- CMD [ARGS...]"));
+                return Err(Error::usage("usage: baton hook-adapt --from <agy|codex> --event <ClaudeEvent> [--mcp-matcher <REGEX>] -- CMD [ARGS...]"));
             }
             Ok(Cli::HookAdapt(crate::hook_adapt::Options {
                 host,
                 event,
+                mcp_matcher,
                 command,
             }))
         }
