@@ -35,22 +35,55 @@ pub fn tools(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// Default AGY native toolset when a Claude subagent omits `tools:` (meaning all tools).
+pub const DEFAULT_AGENT_TOOLS: &[&str] = &[
+    "read_file",
+    "edit_file",
+    "write_file",
+    "run_command",
+    "manage_task",
+    "search_web",
+    "call_mcp_tool",
+];
+
 /// Maps a Claude Code tool name to AGY 1.5.30 native agent frontmatter tool names,
-/// collapsing any `mcp__*` tool into `call_mcp_tool`.
+/// collapsing any `mcp__*` tool into `call_mcp_tool` and replacing deprecated
+/// search tools (`grep_search`, `find_by_name`, `list_dir`) with `read_file`.
 pub fn agent_tools(name: &str) -> &'static [&'static str] {
     if name.starts_with("mcp__") {
         return &["call_mcp_tool"];
     }
     match name {
-        "Read" => &["read_file"],
-        "Write" => &["write_file"],
-        "Edit" | "MultiEdit" => &["edit_file"],
-        "Grep" => &["grep_search"],
-        "Glob" => &["find_by_name"],
-        "LS" => &["list_dir"],
-        "Bash" => &["run_command"],
-        "WebFetch" | "WebSearch" => &["search_web"],
-        "Task" | "Agent" => &["invoke_subagent"],
+        "Read" | "Grep" | "Glob" | "LS" | "read_file" => &["read_file"],
+        "Write" | "write_file" => &["write_file"],
+        "Edit" | "MultiEdit" | "edit_file" => &["edit_file"],
+        "Bash" => &["run_command", "manage_task"],
+        "run_command" => &["run_command"],
+        "manage_task" => &["manage_task"],
+        "WebFetch" | "WebSearch" | "search_web" => &["search_web"],
+        "Task" | "Agent" | "invoke_subagent" => &["invoke_subagent"],
+        "call_mcp_tool" => &["call_mcp_tool"],
+        "list_resources" => &["list_resources"],
+        "read_resource" => &["read_resource"],
+        "ask_question" => &["ask_question"],
+        "schedule" => &["schedule"],
+        _ => &[],
+    }
+}
+
+/// Maps a Claude `disallowedTools` entry to AGY tools to subtract when `tools:` was omitted.
+/// `Grep`/`Glob`/`LS` alone do not remove `read_file` since `Read` remains allowed.
+pub fn disallowed_agy_tools(name: &str) -> &'static [&'static str] {
+    match name {
+        "Read" | "read_file" => &["read_file"],
+        "Write" | "write_file" => &["write_file"],
+        "Edit" | "MultiEdit" | "edit_file" => &["edit_file"],
+        "Bash" => &["run_command", "manage_task"],
+        "run_command" => &["run_command"],
+        "manage_task" => &["manage_task"],
+        "WebFetch" | "WebSearch" | "search_web" => &["search_web"],
+        "Task" | "Agent" | "invoke_subagent" => &["invoke_subagent"],
+        "call_mcp_tool" => &["call_mcp_tool"],
         _ => &[],
     }
 }
@@ -1136,14 +1169,19 @@ mod tests {
         assert!(tools("WebFetch").contains(&"search_web"));
 
         assert_eq!(agent_tools("Read"), &["read_file"]);
+        assert_eq!(agent_tools("Grep"), &["read_file"]);
+        assert_eq!(agent_tools("Glob"), &["read_file"]);
+        assert_eq!(agent_tools("LS"), &["read_file"]);
         assert_eq!(agent_tools("Write"), &["write_file"]);
         assert_eq!(agent_tools("Edit"), &["edit_file"]);
         assert_eq!(agent_tools("MultiEdit"), &["edit_file"]);
-        assert_eq!(agent_tools("Bash"), &["run_command"]);
+        assert_eq!(agent_tools("Bash"), &["run_command", "manage_task"]);
         assert_eq!(agent_tools("WebFetch"), &["search_web"]);
         assert_eq!(agent_tools("WebSearch"), &["search_web"]);
         assert_eq!(agent_tools("Task"), &["invoke_subagent"]);
         assert_eq!(agent_tools("mcp__lean-lsp__lean_goal"), &["call_mcp_tool"]);
+        assert_eq!(disallowed_agy_tools("Bash"), &["run_command", "manage_task"]);
+        assert!(disallowed_agy_tools("Grep").is_empty());
 
         assert_eq!(claude_tool("read_file"), "Read");
         assert_eq!(claude_tool("write_file"), "Write");

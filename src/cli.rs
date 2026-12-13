@@ -136,6 +136,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                     "--dry-run" => options.dry_run = true,
                     "--include-trading" => options.include_trading = true,
                     "--all" => options.all = true,
+                    "--prune" => options.prune = true,
                     "--only" => {
                         options.only = value(&mut args, &flag)?
                             .split(',')
@@ -592,5 +593,14 @@ mod tests {
         }
 
         assert!(args(&["review", "t-1", "--by", "copilot"]).is_err());
+
+        match args(&["sync", "--to", "agy", "--prune", "--dry-run"]).unwrap() {
+            Cli::Sync(opts) => {
+                assert_eq!(opts.hosts, vec!["agy".to_string()]);
+                assert!(opts.prune);
+                assert!(opts.dry_run);
+            }
+            _ => panic!("expected Sync"),
+        }
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "baton",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Bidirectional CLI-to-CLI delegation across Claude Code, Antigravity (agy), Codex, pi and Copilot: briefs in, compact JSON results out, live progress in the agent panel, host-aware self-excluding routing by task difficulty and remaining quota",
   "author": {
     "name": "Shiran Yu"

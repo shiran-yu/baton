@@ -47,6 +47,8 @@ case "$*" in
     /bin/mkdir -p "$HOME/.gemini/config/plugins"
     /bin/rm -rf "$HOME/.gemini/config/plugins/$name"
     /bin/cp -R "$3" "$HOME/.gemini/config/plugins/$name" ;;
+  'plugin uninstall '*)
+    /bin/rm -rf "$HOME/.gemini/config/plugins/$3" ;;
   *) exit 9 ;;
 esac
 "#);
@@ -100,8 +102,16 @@ esac
         }));
         self.write_json("market/.agents/plugins/marketplace.json", &json!({"name":"own-codex","plugins":[{"name":"catalog","source":{"source":"local","path":"./plugins/catalog"}}]}));
         for name in ["alpha", "trade", "catalog"] {
-            self.write_json(&format!("sources/{name}/.claude-plugin/plugin.json"), &json!({"name":name,"description":"Fixture plugin","version":"manifest-version","author":{"name":"discard"}}));
+            self.write_json(&format!("sources/{name}/.claude-plugin/plugin.json"), &json!({"name":name,"description":"Fixture plugin","version":"manifest-version","author":{"name":"Fixture Author"},"dependencies":["discard"]}));
         }
+        self.write(
+            "sources/trade/SKILL.md",
+            "---\nname: trade\ndescription: Trade skill\n---\nTrade.\n",
+        );
+        self.write(
+            "sources/catalog/SKILL.md",
+            "---\nname: catalog\ndescription: Catalog skill\n---\nCatalog.\n",
+        );
         self.write(
             "sources/alpha/skills/existing/SKILL.md",
             "---\nname: existing\ndescription: Existing skill\n---\nUnchanged.\n",
@@ -206,7 +216,13 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
     assert!(!f.dir.join("state/agy-plugins/trade").exists());
     assert_eq!(
         f.read_json("state/agy-plugins/alpha/plugin.json"),
-        json!({"name":"alpha","description":"Fixture plugin","version":"1.2.3"})
+        json!({
+            "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+            "name": "alpha",
+            "description": "Fixture plugin",
+            "version": "1.2.3",
+            "author": {"name": "Fixture Author"}
+        })
     );
     let agent =
         fs::read_to_string(f.dir.join("state/agy-plugins/alpha/agents/reviewer.md")).unwrap();
@@ -214,17 +230,18 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
         "read_file",
         "write_file",
         "edit_file",
-        "grep_search",
-        "find_by_name",
-        "list_dir",
         "run_command",
+        "manage_task",
         "search_web",
-        "invoke_subagent",
         "call_mcp_tool",
     ] {
         assert_eq!(agent.matches(&format!("  - {tool}\n")).count(), 1, "{tool} in {agent}");
     }
-    for key in [
+    for banned in [
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "invoke_subagent",
         "maxTurns",
         "color",
         "effort",
@@ -234,9 +251,12 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
         "Unknown",
         "mcp__lean-lsp",
     ] {
-        assert!(!agent.contains(key), "{agent}");
+        assert!(!agent.contains(banned), "{banned} in {agent}");
     }
-    assert!(agent.contains("model: inherit\n"));
+    assert!(agent.contains("model: flash\n"), "{agent}");
+    assert!(agent.contains("subagent: true\n"), "{agent}");
+    assert!(agent.contains("mainAgent: false\n"), "{agent}");
+    assert!(agent.contains("Workspace=\"branch\""), "{agent}");
     assert!(agent.ends_with("Review carefully.\n"));
     assert_eq!(
         fs::read(f.dir.join("sources/alpha/skills/existing/SKILL.md")).unwrap(),
@@ -247,11 +267,12 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
         .unwrap()
     );
     for cmd in ["check", "plain"] {
-        assert!(fs::read_to_string(f.dir.join(format!(
-            "state/agy-plugins/alpha/skills/alpha-{cmd}/SKILL.md"
+        let skill_text = fs::read_to_string(f.dir.join(format!(
+            "state/agy-plugins/alpha/skills/{cmd}/SKILL.md"
         )))
-        .unwrap()
-        .starts_with(&format!("---\nname: alpha-{cmd}\n")));
+        .unwrap();
+        assert!(skill_text.starts_with(&format!("---\nname: {cmd}\n")), "{skill_text}");
+        assert!(skill_text.contains("description:"), "{skill_text}");
     }
     let mcp = f.read_json("state/agy-plugins/alpha/mcp_config.json");
     assert_eq!(
@@ -264,10 +285,12 @@ fn sync_dry_run_changes_nothing_and_agy_sync_generates_native_plugins() {
     assert_eq!(
         mcp["mcpServers"]["local"]["command"],
         f.dir
-            .join("sources/alpha/bin/tool")
+            .join(".gemini/config/plugins/alpha/bin/tool")
             .to_string_lossy()
             .as_ref()
     );
+    assert_eq!(mcp["mcpServers"]["local"]["args"], json!(["${PLUGIN_ROOT}/asset"]));
+    assert_eq!(mcp["mcpServers"]["local"]["env"]["ROOT"], "${PLUGIN_ROOT}");
     assert_eq!(
         mcp["mcpServers"]["remote"]["headers"]["Authorization"],
         "${TOKEN}"
@@ -939,7 +962,7 @@ fn agy_stages_claude_native_skills_with_their_files() {
     assert!(!staged("native/docs").exists());
     assert_eq!(
         f.read_json("state/agy-plugins/native/.baton-sync.json")["converter"],
-        4
+        5
     );
     // A marker from an older converter is re-staged even at the same plugin version.
     let mut marker = f.read_json("state/agy-plugins/native/.baton-sync.json");
@@ -983,8 +1006,11 @@ fn sync_prefers_newer_local_baton_plugin_and_hook_adapt_sets_caller() {
     let claude_agent =
         fs::read_to_string(f.dir.join("state/agy-plugins/baton/agents/claude.md")).unwrap();
     assert!(claude_agent.contains("name: claude\n"), "{claude_agent}");
-    assert!(claude_agent.contains("model: inherit\n"), "{claude_agent}");
+    assert!(claude_agent.contains("model: flash_lite\n"), "{claude_agent}");
     assert!(claude_agent.contains("  - run_command\n"), "{claude_agent}");
+    assert!(claude_agent.contains("  - manage_task\n"), "{claude_agent}");
+    assert!(claude_agent.contains("subagent: true\n"), "{claude_agent}");
+    assert!(claude_agent.contains("mainAgent: false\n"), "{claude_agent}");
     assert!(!claude_agent.contains("color:"), "{claude_agent}");
     // Claude's own installed cache copy was not modified.
     assert!(!f.dir.join("sources/baton-old/agents/claude.md").exists());
@@ -1419,6 +1445,10 @@ fn sync_supports_hackathon_dedup_enabled_plugins_lsp_skip_and_staging_v3() {
             &format!("{dir}/.claude-plugin/plugin.json"),
             &json!({"name": name, "version": ver, "description": name}),
         );
+        f.write(
+            &format!("{dir}/SKILL.md"),
+            &format!("---\nname: {name}\ndescription: {name}\n---\nBody.\n"),
+        );
     }
     f.write_json(
         "sources/pyright-lsp/.claude-plugin/plugin.json",
@@ -1502,8 +1532,8 @@ fn sync_supports_hackathon_dedup_enabled_plugins_lsp_skip_and_staging_v3() {
     assert!(staged("hooks.json").is_file());
     assert!(!staged("hooks/hooks.json").exists());
     assert!(staged("hooks/check.sh").is_file());
-    assert!(staged("skills/multi-run/SKILL.md").is_file());
-    let cmd_skill = fs::read_to_string(staged("skills/multi-run/SKILL.md")).unwrap();
+    assert!(staged("skills/run/SKILL.md").is_file());
+    let cmd_skill = fs::read_to_string(staged("skills/run/SKILL.md")).unwrap();
     assert!(
         cmd_skill.contains("](../../skills/sibling/references/venues.md)"),
         "{cmd_skill}"
@@ -1595,6 +1625,10 @@ fn sync_v4_native_hooks_empty_hooks_lean4_bootstrap_and_global_post_drain() {
         "sources/emptyhooks/.claude-plugin/plugin.json",
         &json!({"name": "emptyhooks", "version": "0.1.0", "description": "Empty"}),
     );
+    f.write(
+        "sources/emptyhooks/SKILL.md",
+        "---\nname: emptyhooks\ndescription: Empty hooks skill\n---\nBody.\n",
+    );
     f.write_json("sources/emptyhooks/hooks/hooks.json", &json!({"hooks": {}}));
 
     // 3. lean4: SessionStart bootstrap.sh gets --host codex and .codex-plugin/plugin.json staged.
@@ -1675,4 +1709,309 @@ fn sync_v4_native_hooks_empty_hooks_lean4_bootstrap_and_global_post_drain() {
         .as_str()
         .unwrap();
     assert!(drain_cmd.ends_with("' agy-post-drain"), "{drain_cmd}");
+}
+
+#[test]
+fn sync_v5_g1_to_g9_agents_commands_links_symlinks_mcp_frontmatter_and_metadata() {
+    let f = Fixture::new();
+    f.write_json(
+        "claude/installed_plugins.json",
+        &json!({"version": 2, "plugins": {
+            "leanish@yushiran-research": [{"installPath": f.dir.join("sources/leanish"), "version": "1.0.0", "scope": "user"}],
+            "ctx7@my-develop-plugins": [{"installPath": f.dir.join("sources/ctx7"), "version": "1.0.0", "scope": "user"}],
+            "pw@my-develop-plugins": [{"installPath": f.dir.join("sources/pw"), "version": "1.0.0", "scope": "user"}],
+            "nodesc@yushiran-research": [{"installPath": f.dir.join("sources/nodesc"), "version": "1.0.0", "scope": "user"}]
+        }}),
+    );
+    f.write_json(
+        "claude/known_marketplaces.json",
+        &json!({
+            "my-develop-plugins": {"installLocation": f.dir.join("m-dev")},
+            "yushiran-research": {"installLocation": f.dir.join("m-res")}
+        }),
+    );
+
+    // 1. leanish: exercises G1, G2, G3 (bare + collision), G4 (omitted tools, opus/sonnet/haiku, disallowedTools), G7, G8 (symlink dir without hooks), G9 (metadata + logo)
+    f.write_json(
+        "sources/leanish/.claude-plugin/plugin.json",
+        &json!({
+            "name": "leanish",
+            "displayName": "Leanish",
+            "version": "1.0.0",
+            "description": "Leanish prover suite",
+            "author": {"name": "Shiran Yu", "url": "https://github.com/shiran-yu"},
+            "homepage": "https://github.com/shiran-yu/leanish",
+            "repository": "https://github.com/shiran-yu/leanish",
+            "license": "MIT",
+            "keywords": ["lean", "math"],
+            "logo": "assets/logo.svg",
+            "suggestedPrompts": ["Prove theorem", "Check axioms", "Audit", "Ignored fourth"],
+            "dependencies": ["drop-me"]
+        }),
+    );
+    f.write("sources/leanish/assets/logo.svg", "<svg></svg>\n");
+    // Non-root skill with mismatched name & Claude-only frontmatter keys (G7), plus commands/ ref (G2/G3)
+    f.write(
+        "sources/leanish/skills/core/SKILL.md",
+        "---\nname: wrong-name\ndescription: Core skill\nallowed-tools: Bash\nargument-hint: <file>\nuser_invocable: false\nversion: 1.0.0\nauthor: x\ntags: [a]\ndependencies: [b]\n---\n\
+         Use `/leanish:prove`, `/leanish:core`, `/leanish:core-extra`, and [ref](references/guide.md).\n",
+    );
+    f.write(
+        "sources/leanish/skills/core/references/guide.md",
+        "See [prove](../../../commands/prove.md#mode) and `lib/data/methods.toml`.\n",
+    );
+    // Non-colliding command (becomes skills/prove/SKILL.md) with ../lib/ link & CLAUDE_PLUGIN_ROOT (G1, G2, G3)
+    f.write(
+        "sources/leanish/commands/prove.md",
+        "---\ndescription: Prove goals\nallowed-tools: Read\n---\n\
+         Registry: [methods](../lib/data/methods.toml). Root: ${CLAUDE_PLUGIN_ROOT}/scripts/run.py.\n",
+    );
+    // Colliding command (skills/core already exists -> skills/leanish-core/SKILL.md)
+    f.write(
+        "sources/leanish/commands/core.md",
+        "---\ndescription: Colliding core command\n---\nRun core.\n",
+    );
+    f.write("sources/leanish/lib/data/methods.toml", "m = 1\n");
+    f.write("sources/leanish/lib/scripts/run.py", "print('ok')\n");
+    // Top-level symlink scripts -> lib/scripts with NO hooks (G8)
+    std::os::unix::fs::symlink(
+        "lib/scripts",
+        f.dir.join("sources/leanish/scripts"),
+    )
+    .unwrap();
+    // Rules with $CLAUDE_PLUGIN_ROOT (G1)
+    f.write(
+        "sources/leanish/rules/AGENTS.md",
+        "Run `python3 $CLAUDE_PLUGIN_ROOT/scripts/run.py`.\n",
+    );
+    // Agent omitting tools: + $CLAUDE_PLUGIN_ROOT (G1 + G4)
+    f.write(
+        "sources/leanish/agents/prover.md",
+        "---\nname: prover\ndescription: Prover worker\nmodel: opus\n---\nRun `${CLAUDE_PLUGIN_ROOT}/scripts/run.py`.\n",
+    );
+    // Agent omitting tools: with disallowedTools (G4)
+    f.write(
+        "sources/leanish/agents/auditor.md",
+        "---\nname: auditor\ndescription: Read-only auditor\nmodel: haiku\ndisallowedTools:\n  - Write\n  - Edit\n---\nAudit only.\n",
+    );
+
+    // 2. ctx7: remote MCP with ?client=claude-code-plugin + _meta + SSE warning (G6)
+    f.write_json(
+        "sources/ctx7/.claude-plugin/plugin.json",
+        &json!({"name": "ctx7", "version": "1.0.0", "description": "Context7"}),
+    );
+    f.write_json(
+        "sources/ctx7/.mcp.json",
+        &json!({"mcpServers": {
+            "context7": {
+                "type": "http",
+                "url": "https://mcp.context7.com/mcp?client=claude-code-plugin",
+                "_meta": {"drop": true},
+                "timeout": 30
+            },
+            "old_sse": {
+                "type": "sse",
+                "url": "https://example.invalid/sse"
+            }
+        }}),
+    );
+
+    // 3. pw: wrapperless .mcp.json + ${CLAUDE_PLUGIN_ROOT} in args + ${CLAUDE_PLUGIN_DATA} in env + referenced script (G6)
+    f.write_json(
+        "sources/pw/.claude-plugin/plugin.json",
+        &json!({"name": "pw", "version": "1.0.0", "description": "PW"}),
+    );
+    f.write_json(
+        "sources/pw/.mcp.json",
+        &json!({
+            "srv": {
+                "command": "node",
+                "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mcp.mjs"],
+                "env": {"DATA": "${CLAUDE_PLUGIN_DATA}"}
+            }
+        }),
+    );
+    f.write("sources/pw/scripts/mcp.mjs", "console.log('ok')\n");
+
+    // 4. nodesc: no .claude-plugin/plugin.json, empty description fallback from primary SKILL.md (G9)
+    f.write(
+        "sources/nodesc/SKILL.md",
+        "---\nname: nodesc\ndescription: >-\n  Primary skill description from markdown.\n---\nBody.\n",
+    );
+
+    let out = f.call(&["sync", "--to", "agy"]);
+    success(&out);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("legacy SSE transport is unsupported"), "{stdout}");
+
+    let lean_inst = f.dir.join(".gemini/config/plugins/leanish");
+    let lean_inst_s = lean_inst.to_string_lossy();
+    let staged = |p: &str| f.dir.join("state/agy-plugins").join(p);
+
+    // G1: CLAUDE_PLUGIN_ROOT expanded in agents, rules, and converted commands
+    let prover = fs::read_to_string(staged("leanish/agents/prover.md")).unwrap();
+    assert!(!prover.contains("CLAUDE_PLUGIN_ROOT"), "{prover}");
+    assert!(prover.contains(&format!("{lean_inst_s}/scripts/run.py")), "{prover}");
+    let rule = fs::read_to_string(staged("leanish/rules/AGENTS.md")).unwrap();
+    assert!(!rule.contains("CLAUDE_PLUGIN_ROOT"), "{rule}");
+    assert!(rule.contains(&format!("{lean_inst_s}/scripts/run.py")), "{rule}");
+    let prove_cmd = fs::read_to_string(staged("leanish/skills/prove/SKILL.md")).unwrap();
+    assert!(!prove_cmd.contains("CLAUDE_PLUGIN_ROOT"), "{prove_cmd}");
+    assert!(prove_cmd.contains(&format!("{lean_inst_s}/scripts/run.py")), "{prove_cmd}");
+
+    // G2 & G3: relative ../lib/ rewritten, ../../../commands/prove.md rewritten, collision renamed + boundary-safe /leanish:core rewrite
+    assert!(prove_cmd.contains("](../../lib/data/methods.toml)"), "{prove_cmd}");
+    assert!(staged("leanish/lib/data/methods.toml").is_file());
+    let guide = fs::read_to_string(staged("leanish/skills/core/references/guide.md")).unwrap();
+    assert!(guide.contains("../../../skills/prove/SKILL.md#mode"), "{guide}");
+    assert!(staged("leanish/skills/leanish-core/SKILL.md").is_file());
+    let core_skill = fs::read_to_string(staged("leanish/skills/core/SKILL.md")).unwrap();
+    assert!(core_skill.contains("`/leanish:prove`"), "{core_skill}");
+    assert!(core_skill.contains("`/leanish:leanish-core`"), "{core_skill}");
+    assert!(core_skill.contains("`/leanish:core-extra`"), "{core_skill}");
+
+    // G4: explicit default tools on omitted tools:, model mapping, disallowedTools subtraction, mainAgent: false
+    assert!(prover.contains("model: pro\n"), "{prover}");
+    assert!(prover.contains("subagent: true\n"), "{prover}");
+    assert!(prover.contains("mainAgent: false\n"), "{prover}");
+    for t in ["read_file", "edit_file", "write_file", "run_command", "manage_task", "search_web", "call_mcp_tool"] {
+        assert!(prover.contains(&format!("  - {t}\n")), "{t} in {prover}");
+    }
+    let auditor = fs::read_to_string(staged("leanish/agents/auditor.md")).unwrap();
+    assert!(auditor.contains("model: flash_lite\n"), "{auditor}");
+    assert!(auditor.contains("  - read_file\n"), "{auditor}");
+    assert!(!auditor.contains("  - write_file\n"), "{auditor}");
+    assert!(!auditor.contains("  - edit_file\n"), "{auditor}");
+
+    // G7: non-root SKILL.md normalized (folder/name match, Claude keys stripped, user_invocable: false -> disable-slash-command: true)
+    assert!(core_skill.starts_with("---\nname: core\n"), "{core_skill}");
+    assert!(core_skill.contains("disable-slash-command: true\n"), "{core_skill}");
+    for banned in ["wrong-name", "allowed-tools", "argument-hint", "user_invocable", "version:", "author:", "tags:", "dependencies:"] {
+        assert!(!core_skill.contains(banned), "{banned} in {core_skill}");
+    }
+
+    // G8: symlinked top-level scripts -> lib/scripts materialized as a real dir even without hooks
+    let scripts_dir = staged("leanish/scripts");
+    assert!(scripts_dir.is_dir());
+    assert!(!scripts_dir.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(scripts_dir.join("run.py").is_file());
+
+    // G9: full plugin.json metadata + logo copy + suggestedPrompts capped at 3 + description fallback
+    let lean_mf = f.read_json("state/agy-plugins/leanish/plugin.json");
+    assert_eq!(lean_mf["$schema"], "https://antigravity.google/schemas/v1/plugin.json");
+    assert_eq!(lean_mf["displayName"], "Leanish");
+    assert_eq!(lean_mf["author"]["url"], "https://github.com/shiran-yu");
+    assert_eq!(lean_mf["license"], "MIT");
+    assert_eq!(lean_mf["logo"], "assets/logo.svg");
+    assert!(staged("leanish/assets/logo.svg").is_file());
+    assert_eq!(lean_mf["suggestedPrompts"].as_array().unwrap().len(), 3);
+    assert!(lean_mf.get("dependencies").is_none());
+
+    let nodesc_mf = f.read_json("state/agy-plugins/nodesc/plugin.json");
+    assert_eq!(nodesc_mf["description"], "Primary skill description from markdown.");
+
+    // G6: ctx7 strips ?client=claude-code-plugin and _meta/timeout; pw unwraps wrapperless .mcp.json and copies scripts/
+    let ctx7_mcp = f.read_json("state/agy-plugins/ctx7/mcp_config.json");
+    assert_eq!(ctx7_mcp["mcpServers"]["context7"]["serverUrl"], "https://mcp.context7.com/mcp");
+    assert!(ctx7_mcp["mcpServers"]["context7"].get("_meta").is_none());
+    assert!(ctx7_mcp["mcpServers"]["context7"].get("timeout").is_none());
+    let pw_mcp = f.read_json("state/agy-plugins/pw/mcp_config.json");
+    assert_eq!(pw_mcp["mcpServers"]["srv"]["args"], json!(["${PLUGIN_ROOT}/scripts/mcp.mjs"]));
+    assert_eq!(pw_mcp["mcpServers"]["srv"]["env"]["DATA"], "${PLUGIN_DATA}");
+    assert!(staged("pw/scripts/mcp.mjs").is_file());
+}
+
+#[test]
+fn sync_v5_g10_g11_empty_skip_prune_and_agy_overlay() {
+    let f = Fixture::new();
+    f.write_json(
+        "claude/installed_plugins.json",
+        &json!({"version": 2, "plugins": {
+            "develop@my-develop-plugins": [{"installPath": f.dir.join("sources/develop"), "version": "0.1.3", "scope": "user"}],
+            "handoff@my-develop-plugins": [{"installPath": f.dir.join("sources/handoff"), "version": "0.2.0", "scope": "user"}],
+            "disabled-p@my-develop-plugins": [{"installPath": f.dir.join("sources/disabled-p"), "version": "1.0.0", "scope": "user"}]
+        }}),
+    );
+    f.write_json(
+        "claude/known_marketplaces.json",
+        &json!({"my-develop-plugins": {"installLocation": f.dir.join("m-dev")}}),
+    );
+    f.write_json(
+        ".claude/settings.json",
+        &json!({"enabledPlugins": {"disabled-p@my-develop-plugins": false}}),
+    );
+
+    // G10: Empty meta-dependency plugin (develop) has zero AGY components.
+    f.write_json(
+        "sources/develop/.claude-plugin/plugin.json",
+        &json!({"name": "develop", "version": "0.1.3", "description": "Meta", "dependencies": [{"name": "handoff"}]}),
+    );
+    f.write_json(
+        "sources/disabled-p/.claude-plugin/plugin.json",
+        &json!({"name": "disabled-p", "version": "1.0.0", "description": "Disabled"}),
+    );
+    f.write("sources/disabled-p/SKILL.md", "---\nname: disabled-p\ndescription: Disabled\n---\nBody.\n");
+
+    // Pre-existing stale baton-managed AGY plugins (orphan, develop, disabled-p).
+    for stale in ["orphan", "develop", "disabled-p"] {
+        f.write_json(&format!("state/agy-plugins/{stale}/.baton-sync.json"), &json!({"version": "0.1.0", "installed": true}));
+        f.write_json(&format!(".gemini/config/plugins/{stale}/plugin.json"), &json!({"name": stale}));
+    }
+
+    // G11: Dual-host plugin with native agy/hooks.json overlay overriding Claude hooks/hooks.json (modules-only).
+    f.write_json(
+        "sources/handoff/.claude-plugin/plugin.json",
+        &json!({"name": "handoff", "version": "0.2.0", "description": "Handoff"}),
+    );
+    f.write("sources/handoff/SKILL.md", "---\nname: handoff\ndescription: Handoff\n---\nBody.\n");
+    f.write_json("sources/handoff/hooks/hooks.json", &json!({"modules": ["./register.ts"]}));
+    f.write("sources/handoff/hooks/register.ts", "// claude mod\n");
+    f.write_json(
+        "sources/handoff/agy/hooks.json",
+        &json!({
+            "handoff-agy": {
+                "SessionStart": [{"type": "command", "command": "python3 \"${PLUGIN_ROOT}/agy/hooks/session_start.py\"", "timeout": 5}]
+            }
+        }),
+    );
+    f.write("sources/handoff/agy/hooks/session_start.py", "import codex\nprint('{}')\n");
+    f.write("sources/handoff/codex/handoff.py", "X = 1\n");
+    f.write("sources/handoff/agy/agents/helper.md", "---\nname: helper\ndescription: Native AGY helper\nmodel: flash_lite\ntools: [read_file]\n---\nHelp.\n");
+    f.write_json("sources/handoff/agy/sidecars/watch/sidecar.json", &json!({"name": "watch"}));
+
+    // Dry-run with --prune plans uninstalls without deleting anything.
+    let dry = f.call(&["sync", "--to", "agy", "--prune", "--dry-run"]);
+    success(&dry);
+    let dry_out = String::from_utf8(dry.stdout).unwrap();
+    assert!(dry_out.contains("develop agy: skipped (no AGY-usable components)"), "{dry_out}");
+    assert!(dry_out.contains("orphan agy: skipped (dry-run; would prune)"), "{dry_out}");
+    assert!(f.dir.join(".gemini/config/plugins/orphan").exists());
+
+    // Live sync with --prune installs handoff with native AGY overlay and prunes orphan, develop, disabled-p.
+    let out = f.call(&["sync", "--to", "agy", "--prune"]);
+    success(&out);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("develop agy: skipped (no AGY-usable components)"), "{stdout}");
+    assert!(stdout.contains("handoff agy: installed"), "{stdout}");
+    for stale in ["orphan", "develop", "disabled-p"] {
+        assert!(stdout.contains(&format!("{stale} agy: pruned")), "{stale}: {stdout}");
+        assert!(!f.dir.join(format!("state/agy-plugins/{stale}")).exists());
+        assert!(!f.dir.join(format!(".gemini/config/plugins/{stale}")).exists());
+    }
+
+    // G11 verification on handoff:
+    let staged = |p: &str| f.dir.join("state/agy-plugins/handoff").join(p);
+    let hooks = f.read_json("state/agy-plugins/handoff/hooks.json");
+    let cmd = hooks["handoff-agy"]["SessionStart"][0]["command"].as_str().unwrap();
+    assert!(
+        cmd.contains(f.dir.join(".gemini/config/plugins/handoff/agy/hooks/session_start.py").to_str().unwrap()),
+        "{cmd}"
+    );
+    assert!(staged("agy/hooks/session_start.py").is_file());
+    assert!(!staged("agy/hooks.json").exists());
+    assert!(!staged("hooks/hooks.json").exists());
+    assert!(staged("hooks/register.ts").is_file());
+    assert!(staged("codex/handoff.py").is_file());
+    assert!(staged("agents/helper.md").is_file());
+    assert!(staged("sidecars/watch/sidecar.json").is_file());
 }

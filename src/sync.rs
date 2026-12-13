@@ -18,6 +18,7 @@ pub struct Options {
     pub only: Vec<String>,
     pub include_trading: bool,
     pub all: bool,
+    pub prune: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -36,6 +37,7 @@ impl Default for Options {
             only: Vec::new(),
             include_trading: false,
             all: false,
+            prune: false,
         }
     }
 }
@@ -195,6 +197,7 @@ pub fn run(home: &Path, options: &Options) -> Res<i32> {
         }
     }
 
+    let mut kept_agy: BTreeSet<String> = BTreeSet::new();
     for cand in &candidates {
         let name = cand.name.as_str();
         let market = cand.market.as_str();
@@ -236,7 +239,10 @@ pub fn run(home: &Path, options: &Options) -> Res<i32> {
                     let skills = skill_paths(&marketplaces, market, name, &active.path);
                     if is_claude_only_lsp(&active.path, &skills) {
                         Ok("skipped (Claude-only lspServers plugin)".into())
+                    } else if is_empty_for_agy(&active.path, &skills) {
+                        Ok("skipped (no AGY-usable components)".into())
                     } else {
+                        kept_agy.insert(name.into());
                         agy(home, name, active, &skills, options.dry_run)
                     }
                 }
@@ -254,6 +260,9 @@ pub fn run(home: &Path, options: &Options) -> Res<i32> {
                 }
             }
         }
+    }
+    if options.prune && options.hosts.iter().any(|host| host == "agy") {
+        prune_agy(home, &kept_agy, &options.only, options.dry_run, &mut failed)?;
     }
     // opencode's background service caches skills until it reloads; a stopped service has nothing to reload.
     if opencode_changed {
@@ -358,6 +367,72 @@ fn candidate_better<T: AsRef<str>>(
     ord.is_gt()
 }
 
+fn has_agy_components(source: &Path, skills: &[String]) -> bool {
+    let has_skills = !skills.is_empty()
+        || source.join("SKILL.md").is_file()
+        || fs::read_dir(source.join("skills"))
+            .map(|e| e.flatten().any(|d| d.path().join("SKILL.md").is_file()))
+            .unwrap_or(false);
+    let has_commands = !markdown_files(&source.join("commands"))
+        .unwrap_or_default()
+        .is_empty();
+    let has_agents = !markdown_files(&source.join("agents"))
+        .unwrap_or_default()
+        .is_empty()
+        || !markdown_files(&source.join("agy/agents"))
+            .unwrap_or_default()
+            .is_empty();
+    let has_native_hooks = [
+        source.join("agy/hooks.json"),
+        source.join("hooks.json"),
+        source.join(".antigravity-plugin/hooks.json"),
+    ]
+    .iter()
+    .any(|p| {
+        p.is_file()
+            && paths::read_json::<Value>(p)
+                .ok()
+                .is_some_and(|v| has_non_empty_native_hooks(&v))
+    });
+    let has_claude_hooks = source.join("hooks/hooks.json").is_file()
+        && paths::read_json::<Value>(&source.join("hooks/hooks.json"))
+            .ok()
+            .is_some_and(|v| {
+                ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]
+                    .iter()
+                    .any(|ev| v["hooks"][ev].as_array().is_some_and(|a| !a.is_empty()))
+            });
+    let manifest = paths::read_json::<Value>(&source.join(".claude-plugin/plugin.json"))
+        .unwrap_or_else(|_| json!({}));
+    let has_mcp = load_mcp_raw(source, &manifest)
+        .ok()
+        .flatten()
+        .and_then(|v| extract_mcp_servers(&v).map(|m| !m.is_empty()))
+        .unwrap_or(false);
+    let has_rules = source.join("AGENTS.md").is_file()
+        || !markdown_files(&source.join("rules"))
+            .unwrap_or_default()
+            .is_empty();
+    let has_bin = fs::read_dir(source.join("bin"))
+        .map(|mut e| e.next().is_some())
+        .unwrap_or(false);
+    let has_sidecars = fs::read_dir(source.join("sidecars"))
+        .map(|mut e| e.next().is_some())
+        .unwrap_or(false)
+        || fs::read_dir(source.join("agy/sidecars"))
+            .map(|mut e| e.next().is_some())
+            .unwrap_or(false);
+    has_skills
+        || has_commands
+        || has_agents
+        || has_native_hooks
+        || has_claude_hooks
+        || has_mcp
+        || has_rules
+        || has_bin
+        || has_sidecars
+}
+
 fn is_claude_only_lsp(source: &Path, skills: &[String]) -> bool {
     let manifest_path = source.join(".claude-plugin/plugin.json");
     let Ok(manifest) = paths::read_json::<Value>(&manifest_path) else {
@@ -369,25 +444,65 @@ fn is_claude_only_lsp(source: &Path, skills: &[String]) -> bool {
     {
         return false;
     }
-    let has_skills = !skills.is_empty()
-        || source.join("SKILL.md").is_file()
-        || fs::read_dir(source.join("skills"))
-            .map(|e| e.flatten().any(|d| d.path().join("SKILL.md").is_file()))
-            .unwrap_or(false);
-    let has_commands = !markdown_files(&source.join("commands"))
-        .unwrap_or_default()
-        .is_empty();
-    let has_agents = !markdown_files(&source.join("agents"))
-        .unwrap_or_default()
-        .is_empty();
-    let has_hooks = source.join("hooks/hooks.json").is_file() || source.join("hooks.json").is_file();
-    let has_mcp = source.join(".mcp.json").is_file();
-    let has_rules = source.join("AGENTS.md").is_file()
-        || !markdown_files(&source.join("rules"))
-            .unwrap_or_default()
-            .is_empty();
-    let has_bin = source.join("bin").is_dir();
-    !(has_skills || has_commands || has_agents || has_hooks || has_mcp || has_rules || has_bin)
+    !has_agy_components(source, skills)
+}
+
+fn is_empty_for_agy(source: &Path, skills: &[String]) -> bool {
+    !has_agy_components(source, skills)
+}
+
+fn prune_agy(
+    home: &Path,
+    kept: &BTreeSet<String>,
+    only: &[String],
+    dry_run: bool,
+    failed: &mut bool,
+) -> Res<()> {
+    let staged_root = home.join("agy-plugins");
+    if !staged_root.is_dir() {
+        return Ok(());
+    }
+    let mut dirs: Vec<(String, PathBuf)> = fs::read_dir(&staged_root)?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name.starts_with('.') {
+                return None;
+            }
+            Some((name, e.path()))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, dir) in dirs {
+        if kept.contains(&name) {
+            continue;
+        }
+        if !only.is_empty() && !only.iter().any(|n| n == &name) {
+            continue;
+        }
+        if dry_run {
+            planned("agy", &["plugin", "uninstall", &name]);
+            println!("{name} agy: skipped (dry-run; would prune)");
+            continue;
+        }
+        match invoke("agy", &["plugin", "uninstall", &name]) {
+            Ok(_) => {
+                if dir.symlink_metadata().is_ok() {
+                    if dir.symlink_metadata()?.file_type().is_symlink() {
+                        let _ = fs::remove_file(&dir);
+                    } else {
+                        let _ = fs::remove_dir_all(&dir);
+                    }
+                }
+                println!("{name} agy: pruned");
+            }
+            Err(error) => {
+                *failed = true;
+                println!("{name} agy: error (prune: {error})");
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn quote(text: &str) -> String {
@@ -781,7 +896,7 @@ impl Copilot {
 }
 
 // Bump when the staged layout changes: every plugin is then re-staged on the next sync.
-const CONVERTER: u64 = 4;
+const CONVERTER: u64 = 5;
 // opencode's staging; bumped when its output changes (3: the plugin-root note), so copies are restaged.
 const OPENCODE_CONVERTER: u64 = 3;
 // A referenced plugin-root entry larger than this stays behind (mo-academic-taste's corpus).
@@ -1102,32 +1217,84 @@ fn remove_nested_claude_hooks(dest: &Path) {
     }
 }
 
-fn collect_hook_text(source: &Path, command_text: &str) -> String {
-    let mut text = String::from(command_text);
-    text.push('\n');
-    let hooks_dir = source.join("hooks");
-    if let Ok(entries) = fs::read_dir(&hooks_dir) {
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for path in paths {
-            if !path.is_file() || path.file_name().is_some_and(|n| n == "hooks.json") {
-                continue;
-            }
-            if fs::metadata(&path).is_ok_and(|m| m.len() <= 512 * 1024) {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    text.push_str(&content);
-                    text.push('\n');
-                }
+fn collect_text_dir(dir: &Path, depth: usize, out: &mut String) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if SKIPPED.contains(&fname) || fname == "hooks.json" {
+            continue;
+        }
+        if path.is_dir() && depth > 0 {
+            collect_text_dir(&path, depth - 1, out);
+        } else if path.is_file() && fs::metadata(&path).is_ok_and(|m| m.len() <= 512 * 1024) {
+            if let Ok(content) = fs::read_to_string(&path) {
+                out.push_str(&content);
+                out.push('\n');
             }
         }
     }
+}
+
+fn collect_hook_text(source: &Path, command_text: &str) -> String {
+    let mut text = String::from(command_text);
+    text.push('\n');
+    collect_text_dir(&source.join("hooks"), 1, &mut text);
+    collect_text_dir(&source.join("agy"), 2, &mut text);
     text
+}
+
+fn copy_agy_overlay_support(source: &Path, dest: &Path) -> Res<()> {
+    let agy_src = source.join("agy");
+    if !agy_src.is_dir() {
+        return Ok(());
+    }
+    let root_only = ["hooks.json", "plugin.json", "mcp_config.json", "agents", "sidecars"];
+    let mut entries: Vec<_> = fs::read_dir(&agy_src)?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    let mut created = false;
+    for entry in entries {
+        let fname = entry.file_name();
+        if fname
+            .to_str()
+            .is_some_and(|s| root_only.contains(&s) || SKIPPED.contains(&s))
+        {
+            continue;
+        }
+        if !created {
+            fs::create_dir_all(dest.join("agy"))?;
+            created = true;
+        }
+        let target = dest.join("agy").join(&fname);
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree_missing(&entry.path(), &target)?;
+        } else if target.symlink_metadata().is_err() {
+            if kind.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(entry.path())?, target)?;
+            } else if kind.is_file() {
+                fs::copy(entry.path(), target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_non_empty_native_hooks(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.values()
+            .any(|group| group.as_object().is_some_and(|events| !events.is_empty()))
+    })
 }
 
 fn stage_hook_support(name: &str, source: &Path, dest: &Path, command_text: &str) -> Res<bool> {
     if source.join("hooks").is_dir() {
         copy_tree_missing(&source.join("hooks"), &dest.join("hooks"))?;
     }
+    copy_agy_overlay_support(source, dest)?;
     remove_nested_claude_hooks(dest);
 
     for common_dir in ["scripts", "lib", "codex", "tools"] {
@@ -1150,6 +1317,7 @@ fn stage_hook_support(name: &str, source: &Path, dest: &Path, command_text: &str
         "mcp_config.json",
         "commands",
         "hooks",
+        "agy",
     ];
     if let Ok(entries) = fs::read_dir(source) {
         let mut names: Vec<(String, PathBuf)> = entries
@@ -1205,15 +1373,23 @@ fn stage_hook_support(name: &str, source: &Path, dest: &Path, command_text: &str
         }
     }
 
-    // Confirm every ${CLAUDE_PLUGIN_ROOT}/<entry> referenced by hook commands exists in dest.
-    for prefix in ["${CLAUDE_PLUGIN_ROOT}/", "$CLAUDE_PLUGIN_ROOT/"] {
+    // Confirm every ${CLAUDE_PLUGIN_ROOT}/<entry> or ${PLUGIN_ROOT}/<entry> referenced by hook commands exists in dest.
+    for prefix in [
+        "${CLAUDE_PLUGIN_ROOT}/",
+        "$CLAUDE_PLUGIN_ROOT/",
+        "${PLUGIN_ROOT}/",
+        "$PLUGIN_ROOT/",
+    ] {
         for (idx, _) in command_text.match_indices(prefix) {
             let rest = &command_text[idx + prefix.len()..];
             let top: String = rest
                 .chars()
                 .take_while(|c| !matches!(c, '/' | '"' | '\'' | '\\' | ' ' | '\t' | '\n' | ';'))
                 .collect();
-            if !top.is_empty() && source.join(&top).exists() && dest.join(&top).symlink_metadata().is_err() {
+            if !top.is_empty()
+                && source.join(&top).exists()
+                && dest.join(&top).symlink_metadata().is_err()
+            {
                 return Ok(false);
             }
         }
@@ -1237,6 +1413,496 @@ fn markdown_files(dir: &Path) -> Res<Vec<PathBuf>> {
 // Never copied into a staged plugin.
 const SKIPPED: [&str; 3] = [".git", "node_modules", "__pycache__"];
 
+const AGY_MCP_KEYS: &[&str] = &[
+    "command",
+    "args",
+    "env",
+    "cwd",
+    "url",
+    "serverUrl",
+    "headers",
+    "oauth",
+    "disabled",
+    "enabledTools",
+    "disabledTools",
+    "tools",
+    "timeoutSeconds",
+    "variables",
+    "authProviderType",
+];
+
+fn load_mcp_raw(source: &Path, manifest: &Value) -> Res<Option<Value>> {
+    for rel in ["agy/mcp_config.json", "mcp_config.json", ".mcp.json"] {
+        let path = source.join(rel);
+        if path.is_file() {
+            return Ok(Some(paths::read_json(&path)?));
+        }
+    }
+    match &manifest["mcpServers"] {
+        Value::String(rel) => {
+            let clean = rel.trim_start_matches("./");
+            if !clean.is_empty() && !clean.split('/').any(|p| p == "..") {
+                let path = source.join(clean);
+                if path.is_file() {
+                    return Ok(Some(paths::read_json(&path)?));
+                }
+            }
+        }
+        Value::Object(map) if !map.is_empty() => {
+            return Ok(Some(json!({"mcpServers": map})));
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn extract_mcp_servers(raw: &Value) -> Option<&serde_json::Map<String, Value>> {
+    if let Some(servers) = raw.get("mcpServers").and_then(Value::as_object) {
+        return Some(servers);
+    }
+    let obj = raw.as_object()?;
+    if obj.values().any(|v| {
+        v.as_object().is_some_and(|m| {
+            m.contains_key("command") || m.contains_key("url") || m.contains_key("serverUrl")
+        })
+    }) {
+        return Some(obj);
+    }
+    None
+}
+
+fn strip_claude_client_param(url: &str) -> String {
+    let (without_frag, frag) = match url.find('#') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, ""),
+    };
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return url.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && *pair != "client=claude-code-plugin")
+        .collect();
+    if kept.is_empty() {
+        format!("{base}{frag}")
+    } else {
+        format!("{base}?{}{frag}", kept.join("&"))
+    }
+}
+
+fn replace_mcp_vars(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            *s = s
+                .replace("${CLAUDE_PLUGIN_ROOT}", "${PLUGIN_ROOT}")
+                .replace("$CLAUDE_PLUGIN_ROOT", "${PLUGIN_ROOT}")
+                .replace("${CLAUDE_PLUGIN_DATA}", "${PLUGIN_DATA}")
+                .replace("$CLAUDE_PLUGIN_DATA", "${PLUGIN_DATA}");
+        }
+        Value::Array(values) => {
+            for v in values {
+                replace_mcp_vars(v);
+            }
+        }
+        Value::Object(values) => {
+            for v in values.values_mut() {
+                replace_mcp_vars(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn stage_mcp_referenced_entries(source: &Path, dest: &Path, text: &str) -> Res<()> {
+    let reserved = [
+        "skills",
+        "SKILL.md",
+        "plugin.json",
+        "hooks.json",
+        "mcp_config.json",
+        "commands",
+    ];
+    for prefix in [
+        "${CLAUDE_PLUGIN_ROOT}/",
+        "$CLAUDE_PLUGIN_ROOT/",
+        "${PLUGIN_ROOT}/",
+        "$PLUGIN_ROOT/",
+    ] {
+        for (idx, _) in text.match_indices(prefix) {
+            let rest = &text[idx + prefix.len()..];
+            let top: String = rest
+                .chars()
+                .take_while(|c| !matches!(c, '/' | '"' | '\'' | '\\' | ' ' | '\t' | '\n' | ','))
+                .collect();
+            if top.is_empty()
+                || top.starts_with('.')
+                || reserved.contains(&top.as_str())
+                || SKIPPED.contains(&top.as_str())
+            {
+                continue;
+            }
+            let src_entry = source.join(&top);
+            let dst_entry = dest.join(&top);
+            if !src_entry.exists() || dst_entry.symlink_metadata().is_ok() {
+                continue;
+            }
+            let measured = fs::canonicalize(&src_entry).unwrap_or_else(|_| src_entry.clone());
+            if size(&measured) > RESOURCE_CAP {
+                continue;
+            }
+            if src_entry.is_dir() {
+                copy_tree_missing(&src_entry, &dst_entry)?;
+            } else if src_entry.is_file() {
+                fs::copy(&src_entry, &dst_entry)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_command_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("](../") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + "](../".len()..];
+        if after.starts_with("../") || after.starts_with("..)") {
+            out.push_str("](../");
+        } else {
+            out.push_str("](../../");
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_slash_command_ref(text: &str, plugin: &str, cmd: &str, skill: &str) -> String {
+    let needle = format!("/{plugin}:{cmd}");
+    let replacement = format!("/{plugin}:{skill}");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(&needle) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + needle.len()..];
+        let boundary = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if boundary {
+            out.push_str(&replacement);
+        } else {
+            out.push_str(&needle);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut cut: String = collapsed.chars().take(keep).collect();
+    if let Some(pos) = cut.rfind(' ') {
+        if pos >= keep / 2 {
+            cut.truncate(pos);
+        }
+    }
+    format!("{}...", cut.trim_end_matches(|c: char| c.is_whitespace() || ",;:.".contains(c)))
+}
+
+fn extract_frontmatter_description(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.first() != Some(&"---") {
+        return None;
+    }
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, l)| **l == "---")
+        .map(|(i, _)| i)?;
+    let mut i = 1;
+    while i < end {
+        let line = lines[i];
+        if !line.starts_with(char::is_whitespace) {
+            if let Some((key, val)) = line.split_once(':') {
+                if key.trim() == "description" {
+                    let trimmed = val.trim();
+                    let mut parts = Vec::new();
+                    if !matches!(trimmed, "" | ">" | ">-" | "|" | "|-") {
+                        parts.push(trimmed.trim_matches(['"', '\'']).to_string());
+                    }
+                    let mut j = i + 1;
+                    while j < end
+                        && (lines[j].starts_with(char::is_whitespace) || lines[j].trim().is_empty())
+                    {
+                        let t = lines[j].trim();
+                        if !t.is_empty() {
+                            parts.push(t.to_string());
+                        }
+                        j += 1;
+                    }
+                    let joined = parts.join(" ");
+                    if !joined.is_empty() {
+                        return Some(joined);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn primary_skill_description(name: &str, dest: &Path) -> Option<String> {
+    let primary = dest.join("skills").join(name).join("SKILL.md");
+    if let Ok(text) = fs::read_to_string(&primary) {
+        if let Some(desc) = extract_frontmatter_description(&text) {
+            return Some(truncate_chars(&desc, 160));
+        }
+    }
+    let mut dirs: Vec<PathBuf> = fs::read_dir(dest.join("skills"))
+        .map(|e| e.flatten().map(|d| d.path()).collect())
+        .unwrap_or_default();
+    dirs.sort();
+    for dir in dirs {
+        if let Ok(text) = fs::read_to_string(dir.join("SKILL.md")) {
+            if let Some(desc) = extract_frontmatter_description(&text) {
+                return Some(truncate_chars(&desc, 160));
+            }
+        }
+    }
+    None
+}
+
+fn valid_https_url(val: &Value) -> Option<String> {
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://"))
+        .map(String::from)
+}
+
+fn sanitize_author(val: &Value) -> Option<Value> {
+    match val {
+        Value::String(s) if !s.trim().is_empty() => Some(json!(s.trim())),
+        Value::Object(map) => {
+            let name = map.get("name").and_then(Value::as_str)?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let mut out = serde_json::Map::new();
+            out.insert("name".into(), json!(name));
+            if let Some(email) = map
+                .get("email")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert("email".into(), json!(email));
+            }
+            if let Some(url) = map.get("url").and_then(valid_https_url) {
+                out.insert("url".into(), json!(url));
+            }
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+fn sanitize_repository(val: &Value) -> Option<Value> {
+    match val {
+        Value::String(_) => valid_https_url(val).map(Value::String),
+        Value::Object(map) => {
+            let url = map.get("url").and_then(valid_https_url)?;
+            let mut out = serde_json::Map::new();
+            if let Some(kind) = map
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert("type".into(), json!(kind));
+            }
+            out.insert("url".into(), json!(url));
+            Some(Value::Object(out))
+        }
+        _ => None,
+    }
+}
+
+fn write_agy_manifest(name: &str, version: &str, source: &Path, dest: &Path) -> Res<()> {
+    // Merge lowest-to-highest precedence: codex < claude < .antigravity-plugin < agy/plugin.json
+    let mut merged = serde_json::Map::new();
+    for rel in [
+        ".codex-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+        ".antigravity-plugin/plugin.json",
+        "agy/plugin.json",
+    ] {
+        let path = source.join(rel);
+        if path.is_file() {
+            if let Ok(Value::Object(map)) = paths::read_json::<Value>(&path) {
+                for (k, v) in map {
+                    merged.insert(k, v);
+                }
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "$schema".into(),
+        json!("https://antigravity.google/schemas/v1/plugin.json"),
+    );
+    out.insert("name".into(), json!(name));
+    if let Some(display) = merged
+        .get("displayName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("displayName".into(), json!(display));
+    }
+    let desc = merged
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| primary_skill_description(name, dest))
+        .unwrap_or_default();
+    out.insert("description".into(), json!(desc));
+    out.insert("version".into(), json!(version));
+    if let Some(author) = merged.get("author").and_then(sanitize_author) {
+        out.insert("author".into(), author);
+    }
+    if let Some(homepage) = merged.get("homepage").and_then(valid_https_url) {
+        out.insert("homepage".into(), json!(homepage));
+    }
+    if let Some(repo) = merged.get("repository").and_then(sanitize_repository) {
+        out.insert("repository".into(), repo);
+    }
+    if let Some(license) = merged
+        .get("license")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("license".into(), json!(license));
+    }
+    if let Some(keywords) = merged.get("keywords").and_then(Value::as_array) {
+        let clean: Vec<Value> = keywords
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| json!(s))
+            .collect();
+        if !clean.is_empty() {
+            out.insert("keywords".into(), Value::Array(clean));
+        }
+    }
+    if let Some(logo) = merged
+        .get("logo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.starts_with('/')
+                && !s.contains("://")
+                && !s.split('/').any(|p| p == "..")
+                && [".svg", ".png", ".jpg", ".jpeg", ".webp"]
+                    .iter()
+                    .any(|ext| s.to_ascii_lowercase().ends_with(ext))
+        })
+    {
+        let logo_clean = logo.trim_start_matches("./");
+        let src_logo = source.join(logo_clean);
+        if src_logo.is_file() {
+            let dst_logo = dest.join(logo_clean);
+            if dst_logo.symlink_metadata().is_err() {
+                if let Some(parent) = dst_logo.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src_logo, &dst_logo)?;
+            }
+            out.insert("logo".into(), json!(logo_clean));
+        }
+    }
+    if let Some(prompts) = merged.get("suggestedPrompts").and_then(Value::as_array) {
+        let clean: Vec<Value> = prompts
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .map(|s| json!(s))
+            .collect();
+        if !clean.is_empty() {
+            out.insert("suggestedPrompts".into(), Value::Array(clean));
+        }
+    }
+    if merged.get("disabled") == Some(&Value::Bool(true)) {
+        out.insert("disabled".into(), json!(true));
+    }
+    paths::write_json(&dest.join("plugin.json"), &Value::Object(out))
+}
+
+fn materialize_top_level_symlinks(source: &Path, dest: &Path) -> Res<()> {
+    let reserved = [
+        "skills",
+        "SKILL.md",
+        "plugin.json",
+        "hooks.json",
+        "mcp_config.json",
+        "commands",
+        "agents",
+        "rules",
+        "agy",
+    ];
+    let Ok(entries) = fs::read_dir(source) else {
+        return Ok(());
+    };
+    let mut items: Vec<_> = entries.flatten().collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_symlink() {
+            continue;
+        }
+        let Ok(entry_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if entry_name.starts_with('.')
+            || reserved.contains(&entry_name.as_str())
+            || SKIPPED.contains(&entry_name.as_str())
+        {
+            continue;
+        }
+        let dst_entry = dest.join(&entry_name);
+        if dst_entry.symlink_metadata().is_ok() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        if !canon.starts_with(source) || !canon.is_dir() || size(&canon) > RESOURCE_CAP {
+            continue;
+        }
+        let rel_target = canon.strip_prefix(source).ok();
+        let target_top = rel_target
+            .and_then(|p| p.components().next())
+            .and_then(|c| c.as_os_str().to_str());
+        if target_top.is_some_and(|top| dest.join(top).exists()) {
+            copy_tree_missing(&entry.path(), &dst_entry)?;
+        }
+    }
+    Ok(())
+}
+
 // fn build_agy(name: &str, version: &str, source: &Path, dest: &Path) -> Res<()> {
 fn build_agy(
     name: &str,
@@ -1251,14 +1917,10 @@ fn build_agy(
     } else {
         json!({})
     };
-    paths::write_json(
-        &dest.join("plugin.json"),
-        &json!({"name":name,"description":manifest["description"].as_str().unwrap_or(""),"version":version}),
-    )?;
     let installed = crate::usage::user_home()
         .join(".gemini/config/plugins")
         .join(name);
-    let notes = stage_skills(name, source, dest, skills, &installed)?;
+    let mut notes = stage_skills(name, source, dest, skills, &installed)?;
     // Strip any unconverted Claude hooks/hooks.json copied inside a root-skill folder (e.g. yu-writing-taste).
     if let Ok(skill_dirs) = fs::read_dir(dest.join("skills")) {
         for entry in skill_dirs.flatten() {
@@ -1268,6 +1930,12 @@ fn build_agy(
     copy_tree(&source.join("bin"), &dest.join("bin"))?;
     if source.join("keyfob.json").is_file() && dest.join("keyfob.json").symlink_metadata().is_err() {
         fs::copy(source.join("keyfob.json"), dest.join("keyfob.json"))?;
+    }
+    if source.join("sidecars").is_dir() {
+        copy_tree_missing(&source.join("sidecars"), &dest.join("sidecars"))?;
+    }
+    if source.join("agy/sidecars").is_dir() {
+        copy_tree_missing(&source.join("agy/sidecars"), &dest.join("sidecars"))?;
     }
     if source.join("rules").is_dir() {
         copy_tree(&source.join("rules"), &dest.join("rules"))?;
@@ -1281,9 +1949,16 @@ fn build_agy(
         fs::create_dir_all(dest.join("rules"))?;
         fs::copy(source.join("AGENTS.md"), dest.join("rules/AGENTS.md"))?;
     }
+    let mut converted_cmds: Vec<(String, String)> = Vec::new();
+    let mut extra_md_text = String::new();
     for path in markdown_files(&source.join("commands"))? {
-        let cmd = path.file_stem().unwrap().to_string_lossy();
-        let skill = format!("{name}-{cmd}");
+        let cmd = path.file_stem().unwrap().to_string_lossy().into_owned();
+        // Prefer bare `<cmd>` when non-colliding so AGY exposes `/<plugin>:<cmd>` and `/<cmd>`.
+        let skill = if dest.join("skills").join(&cmd).symlink_metadata().is_err() {
+            cmd.clone()
+        } else {
+            format!("{name}-{cmd}")
+        };
         let dir = dest.join("skills").join(&skill);
         // A copied skill may be a symlink; do not overwrite it through the link.
         if dir.symlink_metadata().is_ok() {
@@ -1293,56 +1968,154 @@ fn build_agy(
             ));
         }
         fs::create_dir_all(&dir)?;
-        let content = fs::read_to_string(path)?.replace("](../skills/", "](../../skills/");
-        fs::write(
-            dir.join("SKILL.md"),
-            frontmatter(&content, Some(&skill), false),
-        )?;
+        let content = rewrite_command_links(&fs::read_to_string(&path)?);
+        let staged_text = skill_frontmatter(&content, &skill);
+        extra_md_text.push_str(&staged_text);
+        extra_md_text.push('\n');
+        fs::write(dir.join("SKILL.md"), staged_text)?;
+        converted_cmds.push((cmd, skill));
     }
     for path in markdown_files(&source.join("agents"))? {
         let dir = dest.join("agents");
         fs::create_dir_all(&dir)?;
-        fs::write(
-            dir.join(path.file_name().unwrap()),
-            frontmatter(&fs::read_to_string(&path)?, None, true),
-        )?;
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        let staged_text = agent_frontmatter(&fs::read_to_string(&path)?, &stem);
+        extra_md_text.push_str(&staged_text);
+        extra_md_text.push('\n');
+        fs::write(dir.join(path.file_name().unwrap()), staged_text)?;
     }
-    if source.join("AGENTS.md").is_file() {
+    for path in markdown_files(&source.join("agy/agents"))? {
+        let dir = dest.join("agents");
+        fs::create_dir_all(&dir)?;
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        let staged_text = agent_frontmatter(&fs::read_to_string(&path)?, &stem);
+        extra_md_text.push_str(&staged_text);
+        extra_md_text.push('\n');
+        fs::write(dir.join(path.file_name().unwrap()), staged_text)?;
+    }
+    for file in markdown_under(&dest.join("rules")) {
+        if let Ok(t) = fs::read_to_string(&file) {
+            extra_md_text.push_str(&t);
+            extra_md_text.push('\n');
+        }
+    }
+    if !extra_md_text.is_empty() {
+        let (copy, _) = referenced(source, &extra_md_text, false, &BTreeSet::new())?;
+        for entry in copy {
+            let src_entry = source.join(&entry);
+            let target = dest.join(&entry);
+            if target.symlink_metadata().is_err() {
+                if src_entry.is_dir() {
+                    copy_tree(&src_entry, &target)?;
+                } else {
+                    fs::copy(&src_entry, &target)?;
+                }
+            }
+        }
+    }
+    if source.join("AGENTS.md").is_file() || !converted_cmds.is_empty() {
+        let has_root_agents = source.join("AGENTS.md").is_file();
         for sub in ["skills", "agents"] {
             for file in markdown_under(&dest.join(sub)) {
-                if let Ok(text) = fs::read_to_string(&file) {
-                    if text.contains("../../AGENTS.md") {
-                        fs::write(&file, text.replace("../../AGENTS.md", "../../rules/AGENTS.md"))?;
+                if let Ok(mut text) = fs::read_to_string(&file) {
+                    let orig = text.clone();
+                    if has_root_agents && text.contains("../../AGENTS.md") {
+                        text = text.replace("../../AGENTS.md", "../../rules/AGENTS.md");
+                    }
+                    for (cmd, skill) in &converted_cmds {
+                        let from3 = format!("../../../commands/{cmd}.md");
+                        let to3 = format!("../../../skills/{skill}/SKILL.md");
+                        if text.contains(&from3) {
+                            text = text.replace(&from3, &to3);
+                        }
+                        let from2 = format!("../../commands/{cmd}.md");
+                        let to2 = format!("../../skills/{skill}/SKILL.md");
+                        if text.contains(&from2) {
+                            text = text.replace(&from2, &to2);
+                        }
+                        if skill != cmd {
+                            text = replace_slash_command_ref(&text, name, cmd, skill);
+                        }
+                    }
+                    if text != orig {
+                        fs::write(&file, text)?;
                     }
                 }
             }
         }
     }
-    let mcp = source.join(".mcp.json");
-    if mcp.is_file() {
-        let mut value: Value = paths::read_json(&mcp)?;
-        replace_root(&mut value, &source.to_string_lossy());
-        if let Some(servers) = value["mcpServers"].as_object_mut() {
-            for server in servers.values_mut() {
-                if let Some(server) = server.as_object_mut() {
-                    // AGY infers transport from command vs url/serverUrl; keeping Claude's "type" fails --strict.
-                    server.remove("type");
-                    if let Some(url) = server.remove("url") {
-                        server.insert("serverUrl".into(), url);
+    if let Some(raw_mcp) = load_mcp_raw(source, &manifest)? {
+        if let Some(servers) = extract_mcp_servers(&raw_mcp) {
+            let raw_text = raw_mcp.to_string();
+            stage_mcp_referenced_entries(source, dest, &raw_text)?;
+            let installed_str = installed.to_string_lossy();
+            let mut out_servers = serde_json::Map::new();
+            for (srv_name, srv_val) in servers {
+                let Some(srv) = srv_val.as_object() else {
+                    continue;
+                };
+                let raw_url = srv
+                    .get("serverUrl")
+                    .or_else(|| srv.get("url"))
+                    .and_then(Value::as_str);
+                let is_sse = srv.get("type").and_then(Value::as_str) == Some("sse")
+                    || raw_url.is_some_and(|u| {
+                        u.split(['?', '#'])
+                            .next()
+                            .is_some_and(|p| p.ends_with("/sse"))
+                    });
+                if is_sse {
+                    notes.push(format!(
+                        "mcp {srv_name}: legacy SSE transport is unsupported by agy; bridge with mcp-remote"
+                    ));
+                }
+                let mut clean = serde_json::Map::new();
+                for (k, v) in srv {
+                    if !AGY_MCP_KEYS.contains(&k.as_str()) {
+                        continue;
                     }
+                    let key = if k == "url" && !srv.contains_key("serverUrl") {
+                        "serverUrl".to_string()
+                    } else {
+                        k.clone()
+                    };
+                    let mut val = v.clone();
+                    if key == "command" {
+                        // AGY does not expand ${PLUGIN_ROOT} inside "command", only in args/env/cwd.
+                        replace_root_native(&mut val, &installed_str);
+                    } else {
+                        replace_mcp_vars(&mut val);
+                    }
+                    if matches!(key.as_str(), "serverUrl" | "url") {
+                        if let Value::String(u) = &mut val {
+                            *u = strip_claude_client_param(u);
+                        }
+                    }
+                    clean.insert(key, val);
+                }
+                if !clean.is_empty() {
+                    out_servers.insert(srv_name.clone(), Value::Object(clean));
                 }
             }
+            if !out_servers.is_empty() {
+                paths::write_json(
+                    &dest.join("mcp_config.json"),
+                    &json!({"mcpServers": out_servers}),
+                )?;
+            }
         }
-        paths::write_json(
-            &dest.join("mcp_config.json"),
-            &json!({"mcpServers":value["mcpServers"]}),
-        )?;
     }
-    let native_hooks = source.join("hooks.json");
+    let native_hooks = [
+        source.join("agy/hooks.json"),
+        source.join("hooks.json"),
+        source.join(".antigravity-plugin/hooks.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
     let claude_hooks = source.join("hooks/hooks.json");
-    if native_hooks.is_file() {
-        let mut value: Value = paths::read_json(&native_hooks)?;
-        if value.as_object().is_some_and(|m| !m.is_empty()) {
+    if let Some(native_path) = native_hooks {
+        let mut value: Value = paths::read_json(&native_path)?;
+        if has_non_empty_native_hooks(&value) {
             let self_contained = stage_hook_support(name, source, dest, &value.to_string())?;
             let hook_root = if self_contained {
                 installed.as_path()
@@ -1373,7 +2146,23 @@ fn build_agy(
     } else {
         remove_nested_claude_hooks(dest);
     }
-    // Ok(())
+    materialize_top_level_symlinks(source, dest)?;
+    // G1: Expand any remaining ${CLAUDE_PLUGIN_ROOT} / $CLAUDE_PLUGIN_ROOT across skills, agents, and rules.
+    let installed_str = installed.to_string_lossy();
+    for sub in ["skills", "agents", "rules"] {
+        for file in markdown_under(&dest.join(sub)) {
+            if let Ok(text) = fs::read_to_string(&file) {
+                if text.contains("${CLAUDE_PLUGIN_ROOT}") || text.contains("$CLAUDE_PLUGIN_ROOT") {
+                    fs::write(
+                        &file,
+                        text.replace("${CLAUDE_PLUGIN_ROOT}", &installed_str)
+                            .replace("$CLAUDE_PLUGIN_ROOT", &installed_str),
+                    )?;
+                }
+            }
+        }
+    }
+    write_agy_manifest(name, version, source, dest)?;
     Ok(notes)
 }
 
@@ -1448,10 +2237,21 @@ fn stage_skills(
         if root {
             fs::create_dir_all(&out)?;
             let text = fs::read_to_string(dir.join("SKILL.md"))?;
-            // agy wants the skill's name to match its folder.
-            fs::write(out.join("SKILL.md"), frontmatter(&text, Some(&skill), false))?;
+            // agy wants the skill's name to match its folder and clean frontmatter.
+            fs::write(out.join("SKILL.md"), skill_frontmatter(&text, &skill))?;
         } else {
             copy_tree(&dir, &out)?;
+            // G7: Normalize non-root SKILL.md frontmatter too (folder/name match, strip Claude-only keys).
+            let skill_md = out.join("SKILL.md");
+            if let Ok(text) = fs::read_to_string(&skill_md) {
+                if skill_md
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    let _ = fs::remove_file(&skill_md);
+                }
+                fs::write(&skill_md, skill_frontmatter(&text, &skill))?;
+            }
         }
         let local_entries: BTreeSet<String> = if root {
             BTreeSet::new()
@@ -1673,27 +2473,6 @@ fn markdown_under(path: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn replace_root(value: &mut Value, root: &str) {
-    match value {
-        Value::String(s) => {
-            *s = s
-                .replace("${CLAUDE_PLUGIN_ROOT}", root)
-                .replace("$CLAUDE_PLUGIN_ROOT", root)
-        }
-        Value::Array(values) => {
-            for v in values {
-                replace_root(v, root);
-            }
-        }
-        Value::Object(values) => {
-            for v in values.values_mut() {
-                replace_root(v, root);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn replace_root_native(value: &mut Value, root: &str) {
     match value {
         Value::String(s) => {
@@ -1701,6 +2480,7 @@ fn replace_root_native(value: &mut Value, root: &str) {
                 .replace("${CLAUDE_PLUGIN_ROOT}", root)
                 .replace("$CLAUDE_PLUGIN_ROOT", root)
                 .replace("${PLUGIN_ROOT}", root)
+                .replace("$PLUGIN_ROOT", root)
         }
         Value::Array(values) => {
             for v in values {
@@ -1716,9 +2496,7 @@ fn replace_root_native(value: &mut Value, root: &str) {
     }
 }
 
-// Preserve frontmatter fields and their continuation lines without introducing a
-// general YAML parser. Only the Claude scalar/list fields we translate are read.
-fn frontmatter(text: &str, name: Option<&str>, agent: bool) -> String {
+fn split_frontmatter<'a>(text: &'a str) -> (Vec<Vec<&'a str>>, &'a str) {
     let lines: Vec<&str> = text.lines().collect();
     let end = if lines.first() == Some(&"---") {
         lines
@@ -1730,54 +2508,230 @@ fn frontmatter(text: &str, name: Option<&str>, agent: bool) -> String {
     } else {
         None
     };
+    let Some(end) = end else {
+        return (Vec::new(), text);
+    };
     let mut fields: Vec<Vec<&str>> = Vec::new();
-    if let Some(end) = end {
-        for line in &lines[1..end] {
-            if !line.starts_with(char::is_whitespace) && line.contains(':') {
-                fields.push(vec![line]);
-            } else if let Some(field) = fields.last_mut() {
-                field.push(line);
+    for line in &lines[1..end] {
+        if !line.starts_with(char::is_whitespace) && line.contains(':') {
+            fields.push(vec![line]);
+        } else if let Some(field) = fields.last_mut() {
+            field.push(line);
+        }
+    }
+    // Find byte slice of body after the closing `---` line without losing trailing newline.
+    let mut offset = 0usize;
+    for (idx, line) in text.split_inclusive('\n').enumerate() {
+        offset += line.len();
+        if idx == end {
+            return (fields, &text[offset..]);
+        }
+    }
+    (fields, "")
+}
+
+fn parse_yaml_list(field: &[&str]) -> Vec<String> {
+    let mut items = Vec::new();
+    let first_val = field[0].split_once(':').map(|(_, v)| v).unwrap_or("");
+    let push_tokens = |raw: &str, out: &mut Vec<String>| {
+        for part in raw.split(',') {
+            let item = part
+                .trim()
+                .trim_matches(|c| "[]\"'".contains(c))
+                .trim()
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches(|c| "\"'".contains(c))
+                .trim();
+            if !item.is_empty() {
+                out.push(item.to_string());
             }
         }
-    } else if name.is_none() {
-        return text.into();
-    }
-    let mut result = String::from("---\n");
-    if let Some(name) = name {
-        result.push_str(&format!("name: {name}\n"));
-    }
-    for field in fields {
-        let (key, value) = field[0].split_once(':').unwrap();
-        if name.is_some() && key == "name" {
+    };
+    push_tokens(first_val, &mut items);
+    for line in field.iter().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if agent
-            && [
-                "maxTurns",
-                "color",
-                "effort",
-                "isolation",
-                "background",
-                "disallowedTools",
-            ]
-            .contains(&key)
+        push_tokens(trimmed, &mut items);
+    }
+    items
+}
+
+fn field_has_value(field: &[&str]) -> bool {
+    let val = field[0].split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+    if !val.is_empty() && !matches!(val, ">" | ">-" | "|" | "|-" | "\"\"" | "''") {
+        return true;
+    }
+    field.iter().skip(1).any(|l| !l.trim().is_empty())
+}
+
+fn fallback_description(body: &str, fallback_name: &str) -> String {
+    let candidate = body
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("```")
+                && !line.starts_with("---")
+                && !line.starts_with("<!--")
+        })
+        .map(|line| {
+            line.trim_start_matches(|c: char| "#>-* \t".contains(c))
+                .trim()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+    let truncated = truncate_chars(candidate, 160);
+    serde_json::to_string(&truncated).unwrap_or_else(|_| format!("\"{fallback_name}\""))
+}
+
+fn map_agy_model(raw: &str) -> &'static str {
+    let lower = raw.trim().trim_matches(['\'', '"']).to_ascii_lowercase();
+    if lower == "haiku" || lower.starts_with("claude-haiku") || lower == "flash_lite" {
+        "flash_lite"
+    } else if lower == "sonnet" || lower.starts_with("claude-sonnet") || lower == "flash" {
+        "flash"
+    } else if lower == "opus" || lower.starts_with("claude-opus") || lower == "pro" {
+        "pro"
+    } else {
+        "inherit"
+    }
+}
+
+/// Normalize skill/command frontmatter for AGY (G7):
+/// - enforce `name: <skill>` matching the folder
+/// - strip Claude-only keys (`allowed-tools`, `argument-hint`, `user_invocable`, `version`, `author`, `tags`, `dependencies`)
+/// - translate `user_invocable: false` -> `disable-slash-command: true`
+/// - synthesize `description` from opening body line if omitted
+fn skill_frontmatter(text: &str, skill: &str) -> String {
+    let (fields, body) = split_frontmatter(text);
+    let mut has_description = false;
+    let mut has_disable_slash = false;
+    let mut user_invocable_false = false;
+    let mut kept: Vec<Vec<&str>> = Vec::new();
+    for field in fields {
+        let (key, value) = field[0].split_once(':').unwrap();
+        let key = key.trim();
+        if key == "name" {
+            continue;
+        }
+        if matches!(key, "user_invocable" | "user-invocable") {
+            if value
+                .trim()
+                .trim_matches(['\'', '"'])
+                .eq_ignore_ascii_case("false")
+            {
+                user_invocable_false = true;
+            }
+            continue;
+        }
+        if [
+            "allowed-tools",
+            "argument-hint",
+            "version",
+            "author",
+            "tags",
+            "dependencies",
+        ]
+        .contains(&key)
         {
             continue;
         }
-        if agent && key == "tools" {
-            let raw = std::iter::once(value)
-                .chain(field.iter().skip(1).copied())
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut mapped = Vec::new();
-            for tool in raw.split(',') {
-                let tool = tool
+        if key == "disable-slash-command" {
+            has_disable_slash = true;
+        }
+        if key == "description" && field_has_value(&field) {
+            has_description = true;
+        }
+        kept.push(field);
+    }
+    let mut result = String::from("---\n");
+    result.push_str(&format!("name: {skill}\n"));
+    for field in kept {
+        for line in field {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+    if user_invocable_false && !has_disable_slash {
+        result.push_str("disable-slash-command: true\n");
+    }
+    if !has_description {
+        result.push_str(&format!(
+            "description: {}\n",
+            fallback_description(body, skill)
+        ));
+    }
+    result.push_str("---\n");
+    result.push_str(body);
+    result
+}
+
+/// Convert Claude subagent frontmatter to AGY 1.5.30 native subagent frontmatter (G4):
+/// - map `Grep`/`Glob`/`LS` -> `read_file`, `Bash` -> `[run_command, manage_task]`, `mcp__*` -> `call_mcp_tool`
+/// - emit explicit full AGY tool allowlist when Claude omits `tools:` (minus `disallowedTools`)
+/// - set `subagent: true` and `mainAgent: false` unless explicitly specified
+/// - map `haiku` -> `flash_lite`, `sonnet` -> `flash`, `opus` -> `pro`, `inherit` -> `inherit`
+/// - strip Claude-only keys and prepend a workspace-isolation note for `isolation: worktree`
+fn agent_frontmatter(text: &str, stem: &str) -> String {
+    let (fields, body) = split_frontmatter(text);
+    let mut has_name = false;
+    let mut has_description = false;
+    let mut has_subagent = false;
+    let mut has_main_agent = false;
+    let mut has_tools = false;
+    let mut is_worktree = false;
+    let mut disallowed: Vec<String> = Vec::new();
+    for field in &fields {
+        let (key, value) = field[0].split_once(':').unwrap();
+        match key.trim() {
+            "name" if field_has_value(field) => has_name = true,
+            "description" if field_has_value(field) => has_description = true,
+            "subagent" => has_subagent = true,
+            "mainAgent" => has_main_agent = true,
+            "tools" => has_tools = true,
+            "isolation"
+                if value
                     .trim()
-                    .trim_matches(|c| "[]\"'".contains(c))
-                    .trim()
-                    .trim_start_matches('-')
-                    .trim();
-                for mapped_tool in hook_adapt::agent_tools(tool) {
+                    .trim_matches(['\'', '"'])
+                    .eq_ignore_ascii_case("worktree") =>
+            {
+                is_worktree = true;
+            }
+            "disallowedTools" => {
+                disallowed.extend(parse_yaml_list(field));
+            }
+            _ => {}
+        }
+    }
+    let mut result = String::from("---\n");
+    if !has_name {
+        result.push_str(&format!("name: {stem}\n"));
+    }
+    for field in fields {
+        let (key, value) = field[0].split_once(':').unwrap();
+        let key = key.trim();
+        if [
+            "maxTurns",
+            "color",
+            "effort",
+            "isolation",
+            "background",
+            "disallowedTools",
+        ]
+        .contains(&key)
+        {
+            continue;
+        }
+        if key == "tools" {
+            let mut mapped: Vec<&str> = Vec::new();
+            for tool in parse_yaml_list(&field) {
+                if disallowed.iter().any(|d| d == &tool) {
+                    continue;
+                }
+                for mapped_tool in hook_adapt::agent_tools(&tool) {
                     if !mapped.contains(mapped_tool) {
                         mapped.push(*mapped_tool);
                     }
@@ -1791,12 +2745,8 @@ fn frontmatter(text: &str, name: Option<&str>, agent: bool) -> String {
                     result.push_str(&format!("  - {tool}\n"));
                 }
             }
-        } else if agent
-            && key == "model"
-            && ["sonnet", "opus", "haiku", "inherit"]
-                .contains(&value.trim().trim_matches(['\'', '"']))
-        {
-            result.push_str("model: inherit\n");
+        } else if key == "model" {
+            result.push_str(&format!("model: {}\n", map_agy_model(value)));
         } else {
             for line in field {
                 result.push_str(line);
@@ -1804,15 +2754,41 @@ fn frontmatter(text: &str, name: Option<&str>, agent: bool) -> String {
             }
         }
     }
-    result.push_str("---\n");
-    if let Some(end) = end {
-        result.push_str(&lines[end + 1..].join("\n"));
-        if text.ends_with('\n') {
-            result.push('\n');
-        }
-    } else {
-        result.push_str(text);
+    if !has_description {
+        result.push_str(&format!(
+            "description: {}\n",
+            fallback_description(body, stem)
+        ));
     }
+    if !has_subagent {
+        result.push_str("subagent: true\n");
+    }
+    if !has_main_agent {
+        result.push_str("mainAgent: false\n");
+    }
+    if !has_tools {
+        let mut allowed: Vec<&str> = hook_adapt::DEFAULT_AGENT_TOOLS.to_vec();
+        for d in &disallowed {
+            for drop_tool in hook_adapt::disallowed_agy_tools(d) {
+                allowed.retain(|t| t != drop_tool);
+            }
+        }
+        if allowed.is_empty() {
+            result.push_str("tools: []\n");
+        } else {
+            result.push_str("tools:\n");
+            for tool in allowed {
+                result.push_str(&format!("  - {tool}\n"));
+            }
+        }
+    }
+    result.push_str("---\n");
+    if is_worktree {
+        result.push_str(
+            "> Note: This agent expects an isolated workspace (pass `Workspace=\"branch\"` when invoking).\n\n",
+        );
+    }
+    result.push_str(body);
     result
 }
 
@@ -1969,5 +2945,102 @@ fn convert_hooks(name: &str, input: &Value, hook_root: &Path) -> Res<Option<Valu
         Ok(None)
     } else {
         Ok(Some(json!({name: events})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_claude_client_param_preserves_other_query_and_fragment() {
+        assert_eq!(
+            strip_claude_client_param("https://mcp.context7.com/mcp?client=claude-code-plugin"),
+            "https://mcp.context7.com/mcp"
+        );
+        assert_eq!(
+            strip_claude_client_param(
+                "https://mcp.context7.com/mcp?client=claude-code-plugin&v=2#sec"
+            ),
+            "https://mcp.context7.com/mcp?v=2#sec"
+        );
+        assert_eq!(
+            strip_claude_client_param(
+                "https://mcp.context7.com/mcp?a=1&client=claude-code-plugin&b=2"
+            ),
+            "https://mcp.context7.com/mcp?a=1&b=2"
+        );
+        assert_eq!(
+            strip_claude_client_param("https://mcp.figma.com/mcp"),
+            "https://mcp.figma.com/mcp"
+        );
+    }
+
+    #[test]
+    fn rewrite_command_links_adjusts_root_relative_only() {
+        let src = "[s](../skills/lean4/ref.md) [l](../lib/data/m.toml) [r](../README.md) [e](../../../INSTALLATION.md)";
+        let got = rewrite_command_links(src);
+        assert_eq!(
+            got,
+            "[s](../../skills/lean4/ref.md) [l](../../lib/data/m.toml) [r](../../README.md) [e](../../../INSTALLATION.md)"
+        );
+    }
+
+    #[test]
+    fn replace_slash_command_ref_respects_word_boundaries() {
+        assert_eq!(
+            replace_slash_command_ref("Run /p:run and /p:runner and `/p:run`.", "p", "run", "p-run"),
+            "Run /p:p-run and /p:runner and `/p:p-run`."
+        );
+    }
+
+    #[test]
+    fn skill_frontmatter_normalizes_name_strips_claude_keys_and_synthesizes_desc() {
+        let raw = "---\nname: wrong\nallowed-tools: Bash\nargument-hint: <file>\nuser_invocable: false\nversion: 1.0.0\nauthor: x\ntags: [a]\ndependencies: [b]\n---\n# My Skill\nBody.\n";
+        let out = skill_frontmatter(raw, "right");
+        assert!(out.starts_with("---\nname: right\ndisable-slash-command: true\ndescription: \"My Skill\"\n---\n"), "{out}");
+        for banned in ["wrong", "allowed-tools", "argument-hint", "user_invocable", "version:", "author:", "tags:", "dependencies:"] {
+            assert!(!out.contains(banned), "{banned} in {out}");
+        }
+    }
+
+    #[test]
+    fn agent_frontmatter_maps_models_tools_defaults_and_worktree() {
+        let omitted = "---\nname: builder\ndescription: Builds things\nisolation: worktree\n---\nBuild it.\n";
+        let out = agent_frontmatter(omitted, "builder");
+        assert!(out.contains("subagent: true\n"), "{out}");
+        assert!(out.contains("mainAgent: false\n"), "{out}");
+        for t in hook_adapt::DEFAULT_AGENT_TOOLS {
+            assert!(out.contains(&format!("  - {t}\n")), "{t} in {out}");
+        }
+        assert!(out.contains("Workspace=\"branch\""), "{out}");
+        assert!(out.ends_with("Build it.\n"), "{out}");
+
+        let dis = "---\nname: auditor\ndescription: Read only\ndisallowedTools:\n  - Write\n  - Edit\nmodel: opus\n---\nAudit.\n";
+        let out = agent_frontmatter(dis, "auditor");
+        assert!(out.contains("model: pro\n"), "{out}");
+        assert!(out.contains("  - read_file\n"), "{out}");
+        assert!(!out.contains("  - write_file\n"), "{out}");
+        assert!(!out.contains("  - edit_file\n"), "{out}");
+
+        let haiku = "---\nname: relay\ndescription: Fast relay\nmodel: haiku\ntools: Read, Grep, Glob, Bash\n---\nGo.\n";
+        let out = agent_frontmatter(haiku, "relay");
+        assert!(out.contains("model: flash_lite\n"), "{out}");
+        assert_eq!(out.matches("  - read_file\n").count(), 1, "{out}");
+        assert!(out.contains("  - run_command\n"), "{out}");
+        assert!(out.contains("  - manage_task\n"), "{out}");
+        assert!(!out.contains("grep_search") && !out.contains("find_by_name"), "{out}");
+    }
+
+    #[test]
+    fn extract_frontmatter_description_handles_multiline_and_truncates() {
+        let md = "---\nname: s\ndescription: >-\n  First sentence here.\n  Second sentence here.\n---\nBody\n";
+        assert_eq!(
+            extract_frontmatter_description(md).as_deref(),
+            Some("First sentence here. Second sentence here.")
+        );
+        let long = "word ".repeat(60);
+        let t = truncate_chars(&long, 160);
+        assert!(t.chars().count() <= 160 && t.ends_with("..."), "{t}");
     }
 }

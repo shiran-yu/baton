@@ -476,6 +476,7 @@ fn sync_installs_only_owned_plugins_with_native_manifests() {
     fs::create_dir_all(plugin.join(".codex-plugin")).unwrap();
     fs::write(plugin.join(".codex-plugin/plugin.json"), "{}").unwrap();
     fs::write(plugin.join("plugin.json"), "{}").unwrap();
+    fs::write(plugin.join("SKILL.md"), "---\nname: test\ndescription: Test\n---\nBody.\n").unwrap();
     let registry = m.home.join(".claude/plugins");
     fs::create_dir_all(&registry).unwrap();
     fs::write(
