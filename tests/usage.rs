@@ -774,3 +774,51 @@ fn copilot_subagent_matches_task_and_shows_premium_requests() {
         assert_eq!(row["content"], "copilot · low · 1 premium request");
     }
 }
+
+#[test]
+fn statusline_hint_excludes_caller_and_subagent_recognizes_claude() {
+    let f = Fixture::new();
+    let mut snapshot = f.usage(true);
+    let hint_with = |snapshot: &Value, env_key: &str, env_val: &str| {
+        fs::write(f.dir.join("state/usage.json"), snapshot.to_string()).unwrap();
+        let out = f
+            .command()
+            .env(env_key, env_val)
+            .args(["statusline", "hint"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .rsplit_once(": ")
+            .unwrap()
+            .1
+            .trim_end()
+            .to_string()
+    };
+    // From agy: self-excludes agy and recommends claude while CC has quota.
+    assert_eq!(hint_with(&snapshot, "ANTIGRAVITY_AGENT", "1"), "baton:claude first");
+    // From codex: self-excludes codex and recommends agy.
+    assert_eq!(hint_with(&snapshot, "CODEX_THREAD_ID", "th-1"), "baton:agy first");
+    // When Claude 7d is exhausted (100% used), agy falls through to codex.
+    for agent in snapshot["agents"].as_array_mut().unwrap() {
+        if agent["agent"] == "claude" {
+            agent["windows"][1]["used"] = json!(1.0);
+        }
+    }
+    assert_eq!(hint_with(&snapshot, "ANTIGRAVITY_AGENT", "1"), "baton:codex first");
+
+    // Subagent statusline recognizes baton:claude and claude relay rows.
+    let id = "t-20261213-120000-abcd";
+    f.task(id, "claude", 1000);
+    for name in ["claude", "baton:claude"] {
+        let out = f.input(
+            &json!({"tasks":[{"id":"cc","agentType":name,"description":id}]}).to_string(),
+        );
+        let row: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            row["content"].as_str().unwrap().starts_with("claude · medium · 3 files"),
+            "{row}"
+        );
+    }
+}

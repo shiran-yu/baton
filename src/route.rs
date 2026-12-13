@@ -16,6 +16,7 @@ pub const TYPES: [&str; 8] = [
     "review",
     "research",
 ];
+pub const CALLERS: [&str; 5] = ["claude", "agy", "codex", "pi", "none"];
 // 2026-11-02T00:00:00Z. The clock is an explicit routing input.
 #[allow(dead_code)] // unused while agy's Claude route is commented out (2026-11-12)
 pub const THIRD_PARTY_CUTOFF: u64 = 1_793_577_600;
@@ -136,6 +137,7 @@ pub fn classify(
 pub fn posterior(agent: &str, task_type: &str, difficulty: u8, history: &[Entry]) -> (f64, usize) {
     // Research has no measured prior yet; use the neutral Beta(2, 2).
     let (a, b) = match (agent, task_type) {
+        ("claude", _) => (3.0, 1.0),
         ("codex", "implement" | "refactor" | "bugfix" | "test" | "docs" | "mechanical") => {
             (3.0, 1.0)
         }
@@ -180,9 +182,9 @@ pub struct Routing {
     pub candidates: Vec<Candidate>,
 }
 
-fn lead(reason: &str) -> Candidate {
+fn lead_for(agent: &str, reason: &str) -> Candidate {
     Candidate {
-        agent: "claude".into(),
+        agent: agent.into(),
         model: None,
         effort: None,
         score: None,
@@ -194,6 +196,70 @@ fn lead(reason: &str) -> Candidate {
         pace: None,
         skipped: None,
         reason: reason.into(),
+    }
+}
+
+/// Detect which CLI host is calling `baton` from runtime session environment variables.
+/// Ignores configuration path variables such as `CODEX_HOME` or `AGY_CLI_DISABLE_AUTO_UPDATE`.
+pub fn detect_caller() -> Option<String> {
+    detect_caller_from(|k| std::env::var(k).ok())
+}
+
+pub fn detect_caller_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let present = |k: &str| get(k).is_some_and(|v| !v.trim().is_empty());
+    if let Some(explicit) = get("BATON_CALLER").map(|s| s.trim().to_string()) {
+        if explicit == "none" {
+            return None;
+        }
+        if ["claude", "agy", "codex", "pi"].contains(&explicit.as_str()) {
+            return Some(explicit);
+        }
+    }
+    if let Some(worker) = get("BATON_WORKER").map(|s| s.trim().to_string()) {
+        if ["claude", "agy", "codex", "pi"].contains(&worker.as_str()) {
+            return Some(worker);
+        }
+    }
+    if ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"]
+        .into_iter()
+        .any(present)
+    {
+        return Some("claude".into());
+    }
+    if [
+        "ANTIGRAVITY_AGENT",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_SESSION_ID",
+        "ANTIGRAVITY_CLI",
+        "AGY_CONVERSATION_ID",
+        "AGY_SESSION_ID",
+        "AGY_AGENT",
+        "GEMINI_CLI",
+    ]
+    .into_iter()
+    .any(present)
+    {
+        return Some("agy".into());
+    }
+    if ["CODEX_THREAD_ID", "CODEX_SANDBOX", "CODEX_SESSION_ID", "CODEX_CLI"]
+        .into_iter()
+        .any(present)
+    {
+        return Some("codex".into());
+    }
+    if ["PI_SESSION_ID", "PI_AGENT"].into_iter().any(present) {
+        return Some("pi".into());
+    }
+    None
+}
+
+/// Resolve an optional `--caller` CLI override, falling back to `detect_caller()`.
+/// `"none"` explicitly clears caller detection so default routing runs.
+pub fn resolve_caller(explicit: Option<&str>) -> Option<String> {
+    match explicit {
+        Some("none") => None,
+        Some(other) => Some(other.into()),
+        None => detect_caller(),
     }
 }
 
@@ -262,23 +328,110 @@ pub fn priority(agent: &str) -> u8 {
     }
 }
 
-/// Prompt-hook advice from cached quota: the first worker eligible for a default D2 task.
+/// Host-aware worker priority order (0.2.0 bidirectional delegation):
+/// - Claude lead (or unset): pi -> agy -> opencode -> codex -> copilot (identical to before).
+/// - agy lead: pi -> claude -> codex -> copilot (self-excludes agy).
+/// - Codex lead: pi -> agy -> claude -> copilot (self-excludes codex).
+/// - pi lead: agy -> claude -> codex -> copilot (self-excludes pi).
+pub fn priority_for(agent: &str, caller: Option<&str>) -> u8 {
+    match caller {
+        Some("agy") => match agent {
+            "pi" => 0,
+            "claude" => 1,
+            "codex" => 2,
+            "copilot" => 3,
+            _ => 4,
+        },
+        Some("codex") => match agent {
+            "pi" => 0,
+            "agy" => 1,
+            "claude" => 2,
+            "copilot" => 3,
+            _ => 4,
+        },
+        Some("pi") => match agent {
+            "agy" => 0,
+            "claude" => 1,
+            "codex" => 2,
+            "copilot" => 3,
+            _ => 4,
+        },
+        _ => priority(agent),
+    }
+}
+
+/// Choose a default reviewer for `baton review <task>` when `--by` is omitted:
+/// always a different host/model from the worker, and excluding the caller when possible.
+pub fn default_reviewer(worker: &str, caller: Option<&str>, usage: &Usage, d: u8) -> Res<String> {
+    let lead = caller.unwrap_or("claude");
+    let mut reviewers = vec!["agy", "claude", "codex"];
+    reviewers.sort_by_key(|a| priority_for(a, caller));
+    let eligible = |agent: &str| -> bool {
+        if agent == "agy" {
+            crate::agy::tiers("review", d)
+                .into_iter()
+                .any(|m| agy_allowed(usage, m, d))
+        } else {
+            usage
+                .quota(agent, "")
+                .is_ok_and(|q| short(agent, q.remaining, default_cost(agent, d)).is_none())
+        }
+    };
+    let primary: Vec<&str> = reviewers
+        .iter()
+        .copied()
+        .filter(|&a| a != worker && a != lead)
+        .collect();
+    if let Some(agent) = primary.iter().copied().find(|a| eligible(a)) {
+        return Ok(agent.into());
+    }
+    if let Some(agent) = primary.first() {
+        return Ok((*agent).into());
+    }
+    reviewers
+        .into_iter()
+        .find(|&a| a != worker)
+        .map(String::from)
+        .ok_or_else(|| Error::usage("no eligible reviewer available"))
+}
+
+/// Prompt-hook advice from cached quota: the first worker eligible for a default D2 task,
+/// excluding the detected caller host so a host is never told to delegate to itself.
 pub fn hint(usage: &Usage) -> String {
-    hint_in(usage, crate::pi::PI_ROUTED && crate::pi::here())
+    hint_for(
+        usage,
+        crate::pi::PI_ROUTED && crate::pi::here(),
+        detect_caller().as_deref(),
+    )
 }
 
 /// `pi_here`: the current repository may go to pi (pi::guard).
+#[cfg(test)]
 pub fn hint_in(usage: &Usage, pi_here: bool) -> String {
-    if pi_here && usage.quota("pi", "").is_ok() {
-        return "baton:pi first".into();
-    }
-    // for agent in ["codex", "agy", "copilot"] {
-    for agent in ["agy", "opencode", "codex", "copilot"] {
+    hint_for(usage, pi_here, None)
+}
+
+pub fn hint_for(usage: &Usage, pi_here: bool, caller: Option<&str>) -> String {
+    let lead = caller.unwrap_or("claude");
+    let order: &[&str] = match caller {
+        Some("agy") => &["pi", "claude", "codex", "copilot"],
+        Some("codex") => &["pi", "agy", "claude", "copilot"],
+        Some("pi") => &["agy", "claude", "codex", "copilot"],
+        _ => &["pi", "agy", "opencode", "codex", "copilot"],
+    };
+    for &agent in order {
+        if agent == lead {
+            continue;
+        }
+        if agent == "pi" {
+            if pi_here && crate::pi::PI_ROUTED && usage.quota("pi", "").is_ok() {
+                return "baton:pi first".into();
+            }
+            continue;
+        }
         if agent == "opencode" && !crate::worker::OPENCODE_ROUTED {
             continue;
         }
-        // let quota = usage.quota(agent, false);
-        // agy is eligible when any model of its D2 tiers is.
         let models = if agent == "agy" {
             crate::agy::tiers("implement", 2)
         } else {
@@ -295,18 +448,27 @@ pub fn hint_in(usage: &Usage, pi_here: bool) -> String {
             } else {
                 ""
             };
-            // opencode has no relay agent: the lead runs it through Bash.
-            // if agent == "opencode" {
-            //     return "baton run opencode first (Bash, run_in_background)".into();
-            // }
-            // opencode's relay agent: agents/opencode.md (2026-11-22).
             return format!("baton:{agent} first{read}");
         }
     }
     "workers exhausted; keep the work with the lead".into()
 }
 
+#[cfg(test)]
 pub fn recommend(
+    class: &Classification,
+    brief: &Brief,
+    history: &[Entry],
+    usage: &Usage,
+    now: u64,
+    mode: &str,
+    pi_here: bool,
+) -> Routing {
+    recommend_for(class, brief, history, usage, now, mode, pi_here, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn recommend_for(
     class: &Classification,
     brief: &Brief,
     history: &[Entry],
@@ -316,13 +478,16 @@ pub fn recommend(
     mode: &str,
     // The brief's repository may go to pi (pi::guard); pi then leads in both modes.
     pi_here: bool,
+    // Calling CLI host ("claude", "agy", "codex", "pi") or None (default Claude lead).
+    caller: Option<&str>,
 ) -> Routing {
+    let lead_agent = caller.unwrap_or("claude");
     let hard = hard_rule(class, brief);
     // pi takes D4 and command-less briefs too (user 2026-12-10: reviews, analysis, judging at
-    // every difficulty); a risky brief always stays with the lead.
-    let pi_open = pi_here && crate::pi::PI_ROUTED && !class.risky;
+    // every difficulty); a risky brief always stays with the lead. Never self-route pi -> pi.
+    let pi_open = pi_here && crate::pi::PI_ROUTED && !class.risky && lead_agent != "pi";
     if let Some(reason) = hard.filter(|_| !pi_open) {
-        let choice = lead(reason);
+        let choice = lead_for(lead_agent, reason);
         return Routing {
             candidates: vec![choice.clone()],
             choice,
@@ -330,31 +495,18 @@ pub fn recommend(
         };
     }
     let d = class.difficulty;
-    // Quota and task type pick the worker, never a weaker model or effort (user 2026-10-29).
-    // agy: Claude Opus on the 3p bucket until it leaves agy, else Gemini; strongest first.
-    // agy runs Gemini by default since 2026-11-12 (user); a Claude model only through --model.
-    // let mut models = vec![("codex", crate::codex::MODEL, false)];
-    // if now < THIRD_PARTY_CUTOFF && usage.has_third_party() {
-    //     models.push(("agy", crate::agy::MODELS[0], true));
-    // }
-    // models.push(("agy", crate::agy::GEMINI, false));
-    // agy since 2026-11-13 (user): the model policy's tiers in agy.rs, strongest first, each gated
-    // by the buckets that meter it (Argon, else Hydrogen; tool work Hydrogen).
-    // Since 2026-11-18 (user): Argon, then Neon, then Hydrogen, for every task.
-    // let mut models = vec![("codex", crate::codex::MODEL)];
-    // Codex: the strongest model the account lists, at its highest effort (2026-11-21).
     let (codex_model, codex_effort) = usage.codex_model();
     let pi_model = crate::pi::model();
     let mut models = Vec::new();
     if pi_open {
         models.push(("pi", pi_model.as_str()));
     }
-    if hard.is_none() {
+    if hard.is_none() && lead_agent != "codex" {
         models.push(("codex", codex_model.as_str()));
     }
-    // for model in crate::agy::tiers(&class.task_type, d) {
-    //     models.push(("agy", model));
-    // }
+    if hard.is_none() && lead_agent != "claude" {
+        models.push(("claude", crate::claude::MODEL));
+    }
     // Since 2026-12-05 (user): the task type's chain, its first tier with >= 25 % left in every
     // bucket metering it moved to the front (the same order `baton run agy` applies).
     let agy_chain = crate::agy::balanced(
@@ -362,20 +514,21 @@ pub fn recommend(
         |model| agy_allowed(usage, model, d),
         |model| agy_balanced(usage, model),
     );
-    for t in agy_chain.iter().filter(|_| hard.is_none()) {
+    for t in agy_chain
+        .iter()
+        .filter(|_| hard.is_none() && lead_agent != "agy")
+    {
         models.push(("agy", t.model));
     }
     // opencode's free DeepSeek at max (user 2026-11-22); priority() puts it between agy and codex.
-    // Retired 2026-12-10 (user): no DeepSeek; Claude, the lead, takes over when agy runs out.
-    if crate::worker::OPENCODE_ROUTED && hard.is_none() {
+    // Retired 2026-12-10 (user): no DeepSeek; the lead takes over when workers run out.
+    if crate::worker::OPENCODE_ROUTED && hard.is_none() && lead_agent != "opencode" {
         models.push(("opencode", crate::worker::OPENCODE_ALIAS));
     }
-    if mode == "read" && d <= 2 && hard.is_none() {
-        // models.push(("copilot", "auto", false));
+    if mode == "read" && d <= 2 && hard.is_none() && lead_agent != "copilot" {
         models.push(("copilot", "auto"));
     }
     let mut candidates = Vec::new();
-    // for (agent, model, third_party) in models {
     for (agent, model) in models {
         let (p, runs) = posterior(agent, &class.task_type, d, history);
         let cost = if agent == "copilot" {
@@ -397,7 +550,7 @@ pub fn recommend(
                 .find(|t| t.model == model)
                 .and_then(|t| t.effort)
                 .map(String::from),
-            // "codex" => Some(crate::codex::EFFORT.into()),
+            "claude" => Some(crate::claude::EFFORT.into()),
             "codex" => Some(codex_effort.clone()),
             "opencode" => Some(crate::worker::OPENCODE_EFFORT.into()),
             "pi" => Some(crate::pi::EFFORT.into()),
@@ -422,7 +575,6 @@ pub fn recommend(
             skipped: None,
             reason: String::new(),
         };
-        // match usage.quota(agent, third_party) {
         match usage.quota(agent, model) {
             Err(reason) => {
                 c.skipped = Some(reason.clone());
@@ -432,7 +584,9 @@ pub fn recommend(
                 c.remaining = Some(q.remaining);
                 c.window = Some(q.window.clone());
                 c.pace = Some(q.pace);
-                if let Some(reason) = short(agent, q.remaining, cost) {
+                if agent == "claude" && q.remaining <= 0.0 {
+                    c.skipped = Some(format!("claude {} bucket exhausted (0%)", q.window));
+                } else if let Some(reason) = short(agent, q.remaining, cost) {
                     c.skipped = Some(reason.into());
                 } else if candidates
                     .iter()
@@ -465,18 +619,12 @@ pub fn recommend(
         }
         candidates.push(c);
     }
-    // Stable sorting keeps deterministic codex/Gemini/model preference on ties.
-    // candidates.sort_by(|a, b| {
-    //     b.score
-    //         .partial_cmp(&a.score)
-    //         .unwrap_or(std::cmp::Ordering::Equal)
-    // });
-    // Eligible first, then the user's worker priority, then score (user 2026-11-22).
+    // Eligible first, then the host-aware worker priority, then score.
     candidates.sort_by(|a, b| {
         b.score
             .is_some()
             .cmp(&a.score.is_some())
-            .then(priority(&a.agent).cmp(&priority(&b.agent)))
+            .then(priority_for(&a.agent, caller).cmp(&priority_for(&b.agent, caller)))
             .then(
                 b.score
                     .partial_cmp(&a.score)
@@ -488,13 +636,16 @@ pub fn recommend(
         .filter(|c| c.score.is_some())
         .cloned()
         .collect();
-    let fallback = lead(if let Some(reason) = hard {
-        reason
-    } else if eligible.is_empty() {
-        "no eligible workers; keep with the lead"
-    } else {
-        "lead fallback"
-    });
+    let fallback = lead_for(
+        lead_agent,
+        if let Some(reason) = hard {
+            reason
+        } else if eligible.is_empty() {
+            "no eligible workers; keep with the lead"
+        } else {
+            "lead fallback"
+        },
+    );
     let choice = eligible
         .first()
         .cloned()
@@ -1017,5 +1168,151 @@ mod tests {
         // Both spent: agy is not chosen.
         u.0["agy"]["windows"][2]["used"] = json!(0.999);
         assert_ne!(route("Review the parser", &u).choice.agent, "agy");
+    }
+
+    #[test]
+    fn detect_caller_identifies_hosts_and_ignores_config_paths() {
+        let from = |pairs: &[(&str, &str)]| {
+            detect_caller_from(|k| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == k)
+                    .map(|(_, v)| (*v).to_string())
+            })
+        };
+        assert_eq!(from(&[]), None);
+        assert_eq!(from(&[("CODEX_HOME", "/tmp/codex")]), None);
+        assert_eq!(from(&[("CLAUDECODE", "1")]), Some("claude".into()));
+        assert_eq!(
+            from(&[("CLAUDE_CODE_ENTRYPOINT", "cli")]),
+            Some("claude".into())
+        );
+        assert_eq!(from(&[("ANTIGRAVITY_AGENT", "1")]), Some("agy".into()));
+        assert_eq!(
+            from(&[("ANTIGRAVITY_CONVERSATION_ID", "conv-1")]),
+            Some("agy".into())
+        );
+        assert_eq!(from(&[("AGY_SESSION_ID", "s1")]), Some("agy".into()));
+        assert_eq!(from(&[("GEMINI_CLI", "1")]), Some("agy".into()));
+        assert_eq!(from(&[("CODEX_THREAD_ID", "th-1")]), Some("codex".into()));
+        assert_eq!(from(&[("CODEX_SANDBOX", "seatbelt")]), Some("codex".into()));
+        assert_eq!(from(&[("PI_SESSION_ID", "p-1")]), Some("pi".into()));
+        assert_eq!(from(&[("BATON_WORKER", "claude")]), Some("claude".into()));
+        assert_eq!(
+            from(&[("ANTIGRAVITY_AGENT", "1"), ("BATON_CALLER", "codex")]),
+            Some("codex".into())
+        );
+        assert_eq!(
+            from(&[("ANTIGRAVITY_AGENT", "1"), ("BATON_CALLER", "none")]),
+            None
+        );
+        assert_eq!(from(&[("CLAUDECODE", "")]), None);
+    }
+
+    fn full_usage(cc_5h_used: f64, cc_7d_used: f64) -> Usage {
+        Usage(json!({
+            "pi": {"agent": "pi", "remaining": 500.0, "quota_reset_date": "2099-01-01T00:00:00Z"},
+            "codex": {"windows": [{"name": "5h", "used": 0.1, "pace": 0.4}, {"name": "weekly", "used": 0.1, "pace": 0.3}]},
+            "agy": {"windows": [{"id": "gemini-5h", "used": 0.1, "pace": 0.3}, {"id": "gemini-weekly", "used": 0.1, "pace": 0.3}]},
+            "claude": {"windows": [{"window": "5h", "used": cc_5h_used, "pace": 0.4}, {"window": "7d", "used": cc_7d_used, "pace": 0.2}]},
+            "copilot": {"remaining": 150.0}
+        }))
+    }
+
+    #[test]
+    fn bidirectional_route_matrix_and_self_exclusion() {
+        let b = brief("Build a widget", "src/main.rs", "true");
+        let class = classify(&b, None, None).unwrap();
+
+        // 1. Caller = claude (or None): pi -> agy -> codex -> copilot; claude never a worker.
+        let u = full_usage(0.2, 0.2);
+        for caller in [None, Some("claude")] {
+            let r = recommend_for(&class, &b, &[], &u, THIRD_PARTY_CUTOFF, "edit", false, caller);
+            assert_eq!(r.choice.agent, "agy");
+            assert_eq!(r.runner_up.as_ref().unwrap().agent, "codex");
+            // claude only appears as lead fallback (score = None), never as a delegated candidate.
+            assert!(r.candidates.iter().filter(|c| c.agent == "claude").all(|c| c.score.is_none()));
+        }
+
+        // 2. Caller = agy: pi (if pi_here) -> claude (CC > 0) -> codex -> copilot; never agy!
+        let r_pi = recommend_for(&class, &b, &[], &u, THIRD_PARTY_CUTOFF, "edit", true, Some("agy"));
+        assert_eq!(r_pi.choice.agent, "pi");
+        assert_eq!(r_pi.runner_up.as_ref().unwrap().agent, "claude");
+        assert!(r_pi.candidates.iter().filter(|c| c.agent == "agy").all(|c| c.score.is_none()));
+
+        let r_cc = recommend_for(&class, &b, &[], &u, THIRD_PARTY_CUTOFF, "edit", false, Some("agy"));
+        assert_eq!(r_cc.choice.agent, "claude");
+        assert_eq!(r_cc.choice.model.as_deref(), Some(crate::claude::MODEL));
+        assert_eq!(r_cc.choice.effort.as_deref(), Some(crate::claude::EFFORT));
+        assert_eq!(r_cc.runner_up.as_ref().unwrap().agent, "codex");
+
+        // 3. Caller = agy with CC 5h exhausted (used = 1.0 -> 0% remaining) -> skip with clear reason, fall through to codex.
+        let u_5h_zero = full_usage(1.0, 0.2);
+        let r_5h = recommend_for(&class, &b, &[], &u_5h_zero, THIRD_PARTY_CUTOFF, "edit", false, Some("agy"));
+        assert_eq!(r_5h.choice.agent, "codex");
+        let cc = r_5h.candidates.iter().find(|c| c.agent == "claude").unwrap();
+        assert_eq!(cc.skipped.as_deref(), Some("claude 5h bucket exhausted (0%)"));
+
+        // 4. Caller = agy with CC 7d exhausted (used = 1.0 -> 0% remaining) -> skip with clear reason, fall through to codex.
+        let u_7d_zero = full_usage(0.0, 1.0);
+        let r_7d = recommend_for(&class, &b, &[], &u_7d_zero, THIRD_PARTY_CUTOFF, "edit", false, Some("agy"));
+        assert_eq!(r_7d.choice.agent, "codex");
+        let cc = r_7d.candidates.iter().find(|c| c.agent == "claude").unwrap();
+        assert_eq!(cc.skipped.as_deref(), Some("claude 7d bucket exhausted (0%)"));
+
+        // 5. Caller = agy with hard rule or all workers exhausted -> keeps with agy (the caller lead!).
+        let risky = brief("Read secrets", "src/main.rs", "true");
+        let r_risky = recommend_for(
+            &classify(&risky, None, None).unwrap(),
+            &risky,
+            &[],
+            &u,
+            THIRD_PARTY_CUTOFF,
+            "edit",
+            false,
+            Some("agy"),
+        );
+        assert_eq!(r_risky.choice.agent, "agy");
+        let r_empty = recommend_for(&class, &b, &[], &Usage::default(), THIRD_PARTY_CUTOFF, "edit", false, Some("agy"));
+        assert_eq!(r_empty.choice.agent, "agy");
+
+        // 6. Caller = codex: pi -> agy -> claude -> copilot; never codex!
+        let r_cx = recommend_for(&class, &b, &[], &u, THIRD_PARTY_CUTOFF, "edit", false, Some("codex"));
+        assert_eq!(r_cx.choice.agent, "agy");
+        assert_eq!(r_cx.runner_up.as_ref().unwrap().agent, "claude");
+        assert!(r_cx.candidates.iter().filter(|c| c.agent == "codex").all(|c| c.score.is_none()));
+
+        let mut u_no_agy = full_usage(0.2, 0.2);
+        u_no_agy.0["agy"]["error"] = json!("quota reached");
+        let r_cx2 = recommend_for(&class, &b, &[], &u_no_agy, THIRD_PARTY_CUTOFF, "edit", false, Some("codex"));
+        assert_eq!(r_cx2.choice.agent, "claude");
+
+        // 7. Caller = pi: agy -> claude -> codex; never self-routes to pi even with pi_here=true.
+        let r_pi_self = recommend_for(&class, &b, &[], &u, THIRD_PARTY_CUTOFF, "edit", true, Some("pi"));
+        assert_eq!(r_pi_self.choice.agent, "agy");
+        assert!(r_pi_self.candidates.iter().filter(|c| c.agent == "pi").all(|c| c.score.is_none()));
+    }
+
+    #[test]
+    fn hint_for_and_default_reviewer_respect_caller_and_worker() {
+        let u = full_usage(0.2, 0.2);
+        assert_eq!(hint_for(&u, false, None), "baton:agy first");
+        assert_eq!(hint_for(&u, false, Some("claude")), "baton:agy first");
+        assert_eq!(hint_for(&u, false, Some("agy")), "baton:claude first");
+        assert_eq!(hint_for(&u, true, Some("agy")), "baton:pi first");
+        assert_eq!(hint_for(&u, false, Some("codex")), "baton:agy first");
+
+        let u_cc_out = full_usage(0.0, 1.0);
+        assert_eq!(hint_for(&u_cc_out, false, Some("agy")), "baton:codex first");
+
+        // Default reviewer picks a different host from both worker and caller.
+        assert_eq!(default_reviewer("agy", Some("claude"), &u, 2).unwrap(), "codex");
+        assert_eq!(default_reviewer("codex", Some("claude"), &u, 2).unwrap(), "agy");
+        assert_eq!(default_reviewer("codex", Some("agy"), &u, 2).unwrap(), "claude");
+        assert_eq!(default_reviewer("claude", Some("agy"), &u, 2).unwrap(), "codex");
+        assert_eq!(default_reviewer("agy", Some("codex"), &u, 2).unwrap(), "claude");
+        assert_eq!(default_reviewer("claude", Some("codex"), &u, 2).unwrap(), "agy");
+        assert_eq!(default_reviewer("pi", Some("agy"), &u, 2).unwrap(), "claude");
+        assert_eq!(default_reviewer("pi", Some("agy"), &u_cc_out, 2).unwrap(), "codex");
     }
 }

@@ -134,6 +134,7 @@ fn agent(row: &Value) -> Option<&str> {
     match row["agentType"].as_str()? {
         "baton:codex" | "codex" => Some("codex"),
         "baton:agy" | "agy" => Some("agy"),
+        "baton:claude" | "claude" => Some("claude"),
         "baton:copilot" | "copilot" => Some("copilot"),
         "baton:opencode" | "opencode" => Some("opencode"),
         "baton:pi" | "pi" => Some("pi"),

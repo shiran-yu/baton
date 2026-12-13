@@ -96,6 +96,8 @@ pub fn scrub(command: &mut Command, task: &str) {
         }
     }
     command.env("BATON_TASK", task);
+    let next_depth = crate::claude::depth().unwrap_or(0).saturating_add(1);
+    command.env("BATON_DEPTH", next_depth.to_string());
 }
 
 /// Whether the top mount on /tmp is a bind of a subdirectory (pam_namespace, e.g. Isambard login nodes).
@@ -106,7 +108,7 @@ fn tmp_is_bind(mountinfo: &str) -> bool {
             let fields: Vec<&str> = line.split(' ').collect();
             (fields.len() > 4 && fields[4] == "/tmp").then(|| fields[3] != "/")
         })
-        .last()
+        .next_back()
         .unwrap_or(false)
 }
 
@@ -228,6 +230,7 @@ pub fn run(
     }
     command.args(["--json", "-"]);
     scrub(&mut command, &meta.task);
+    command.env("BATON_WORKER", "codex");
     command
         .current_dir(&meta.worktree)
         .stdin(Stdio::piped())
@@ -414,6 +417,9 @@ pub fn one_line(message: &str) -> String {
 }
 
 pub fn quota_error(agent: &str, message: &str) -> bool {
+    if agent == "claude" {
+        return crate::claude::quota_error(message);
+    }
     let lower = message.to_lowercase();
     let markers: &[&str] = if agent == "agy" {
         &[

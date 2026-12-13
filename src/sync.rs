@@ -159,9 +159,19 @@ pub fn run(home: &Path, options: &Options) -> Res<i32> {
                     let skills = skill_paths(&marketplaces, market, name, &entry.path);
                     opencode(home, name, entry, &skills, options.dry_run)
                 } else {
-                    // agy(home, name, entry, options.dry_run)
-                    let skills = skill_paths(&marketplaces, market, name, &entry.path);
-                    agy(home, name, entry, &skills, options.dry_run)
+                    // When syncing baton itself, prefer a newer local source checkout under
+                    // `$BATON_HOME/src/plugins/baton` without mutating Claude Code's plugin cache.
+                    let local_baton = (name == "baton").then(|| home.join("src/plugins/baton"));
+                    let local_override = local_baton.and_then(|dir| {
+                        let ver = manifest_version(&dir)?;
+                        newer(&ver, &entry.version).then_some(Installation {
+                            path: dir,
+                            version: ver,
+                        })
+                    });
+                    let active = local_override.as_ref().unwrap_or(entry);
+                    let skills = skill_paths(&marketplaces, market, name, &active.path);
+                    agy(home, name, active, &skills, options.dry_run)
                 }
             } else {
                 Err(Error::new(1, "no installation entry"))

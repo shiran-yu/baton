@@ -2,6 +2,7 @@
 
 mod agy;
 mod brief;
+mod claude;
 mod cli;
 mod codex;
 mod copilot;
@@ -128,8 +129,12 @@ fn dispatch(cli: Cli) -> Res<i32> {
         doctor::quick();
         return Ok(0);
     }
+    if let Cli::Version = cli {
+        println!("baton {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
     if let Cli::Help = cli {
-        println!("baton run <pi|agy|codex|copilot|auto> --brief FILE [--type T] [--difficulty N] [--mode edit|read] [--effort low|medium|high|xhigh] [--model SLUG] [--task ID] [--base REF] [--timeout SECS] [--no-worktree] [--json] [--auto-fix N] [--detach]\nbaton route --brief FILE [--mode edit|read] [--type T] [--difficulty N] [--json]\nbaton scorecard [--since DAYS] [--json]\nbaton review <task> --by <codex|agy>\nbaton wait <task> [--max SECS]\nbaton fix <task> --notes FILE\nbaton ps [--json]\nbaton show <task> [--diff|--log|--brief]\nbaton accept <task> [--squash]\nbaton drop <task>\nbaton usage [--json] [--refresh]\nbaton statusline <line|hint|subagent>\nbaton doctor [--quick | --scan --out DIR]\nbaton setup [--plan [--json] | --apply ID[,ID...] [--yes]]\nbaton sync [--dry-run] [--to codex,agy,copilot,opencode] [--only NAME[,NAME]] [--include-trading]\nbaton hook-adapt --from <agy|codex> --event <ClaudeEvent> -- CMD [ARGS...]");
+        println!("baton run <pi|agy|claude|codex|copilot|auto> --brief FILE [--caller claude|agy|codex|pi|none] [--type T] [--difficulty N] [--mode edit|read] [--effort low|medium|high|xhigh] [--model SLUG] [--task ID] [--base REF] [--timeout SECS] [--no-worktree] [--json] [--auto-fix N] [--detach]\nbaton route --brief FILE [--caller claude|agy|codex|pi|none] [--mode edit|read] [--type T] [--difficulty N] [--json]\nbaton scorecard [--since DAYS] [--json]\nbaton review <task> [--by <codex|agy|claude>] [--caller claude|agy|codex|pi|none]\nbaton wait <task> [--max SECS]\nbaton fix <task> --notes FILE\nbaton ps [--json]\nbaton show <task> [--diff|--log|--brief]\nbaton accept <task> [--squash]\nbaton drop <task>\nbaton usage [--json] [--refresh]\nbaton statusline <line|hint|subagent>\nbaton doctor [--quick | --scan --out DIR]\nbaton setup [--plan [--json] | --apply ID[,ID...] [--yes]]\nbaton sync [--dry-run] [--to codex,agy,copilot,opencode] [--only NAME[,NAME]] [--include-trading]\nbaton hook-adapt --from <agy|codex> --event <ClaudeEvent> -- CMD [ARGS...]\nbaton --version");
         return Ok(0);
     }
     let home = paths::home()?;
@@ -141,7 +146,8 @@ fn dispatch(cli: Cli) -> Res<i32> {
         Cli::Route(options) => {
             let brief = Brief::parse_for_route(fs::read_to_string(&options.brief)?)?;
             let class = route::classify(&brief, options.task_type.as_deref(), options.difficulty)?;
-            let routing = routing(&home, &brief, &class, &options.mode)?;
+            let caller = route::resolve_caller(options.caller.as_deref());
+            let routing = routing(&home, &brief, &class, &options.mode, caller.as_deref())?;
             if options.json {
                 println!("{}", serde_json::to_string(&routing)?);
             } else {
@@ -162,7 +168,7 @@ fn dispatch(cli: Cli) -> Res<i32> {
             }
             Ok(0)
         }
-        Cli::Review { task, by } => review(&home, &task, by),
+        Cli::Review { task, by, caller } => review(&home, &task, by, caller),
         Cli::Supervise(task) => {
             let dir = home.join("tasks").join(task);
             // The parent transfers its existing lock after spawning this supervisor.
@@ -199,12 +205,16 @@ fn dispatch(cli: Cli) -> Res<i32> {
             let brief = Brief::parse(fs::read_to_string(dir.join("brief.md"))?)?;
             classify_meta(&mut meta, &brief)?;
             meta.rounds += 1;
-            // An explicit agy fix starts a fresh session with the brief and current diff.
-            let text = if meta.agent == "agy" {
-                let diff = git::run(
-                    Path::new(&meta.worktree),
-                    &["diff", &meta.base_commit, "--"],
-                )?;
+            // An explicit agy or claude fix starts a fresh session with the brief and current diff.
+            let text = if meta.agent == "agy" || meta.agent == "claude" {
+                let diff = if !meta.base_commit.is_empty() {
+                    git::run(
+                        Path::new(&meta.worktree),
+                        &["diff", &meta.base_commit, "--"],
+                    )?
+                } else {
+                    String::new()
+                };
                 format!(
                     "{}\n\nFix notes:\n{text}\n\nCurrent diff:\n{diff}",
                     brief.text
@@ -298,7 +308,7 @@ fn dispatch(cli: Cli) -> Res<i32> {
         }
         Cli::Doctor { out, .. } => doctor::run(&home, out.as_deref()),
         Cli::Statusline(_) => Ok(0),
-        Cli::Help => Ok(0),
+        Cli::Version | Cli::Help => Ok(0),
     }
 }
 
@@ -307,6 +317,7 @@ fn routing(
     brief: &Brief,
     class: &route::Classification,
     mode: &str,
+    caller: Option<&str>,
 ) -> Res<route::Routing> {
     // Hard rules do not depend on availability or the ledger being readable.
     let history = if route::hard_rule(class, brief).is_none() {
@@ -315,7 +326,7 @@ fn routing(
     } else {
         Vec::new()
     };
-    Ok(route::recommend(
+    Ok(route::recommend_for(
         class,
         brief,
         &history,
@@ -323,6 +334,7 @@ fn routing(
         paths::now(),
         mode,
         pi::PI_ROUTED && pi::here(),
+        caller,
     ))
 }
 
@@ -357,16 +369,19 @@ fn classify_meta(meta: &mut Meta, brief: &Brief) -> Res<()> {
 }
 
 fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
+    claude::guard_depth()?;
     let text = fs::read_to_string(&run.brief)
         .map_err(|e| Error::usage(format!("{}: {e}", run.brief.display())))?;
     let brief = Brief::parse_for_route(text)?;
     let class = route::classify(&brief, run.task_type.as_deref(), run.difficulty)?;
     if run.agent == "auto" {
-        let choice = routing(home, &brief, &class, &run.mode)?.choice;
-        if choice.agent == "claude" {
+        let caller = route::resolve_caller(run.caller.as_deref());
+        let lead = caller.as_deref().unwrap_or("claude");
+        let choice = routing(home, &brief, &class, &run.mode, caller.as_deref())?.choice;
+        if choice.agent == lead {
             println!(
                 "{}",
-                serde_json::json!({"status":"needs_decision", "agent":"claude",
+                serde_json::json!({"status":"needs_decision", "agent":choice.agent,
                 "notes":choice.reason, "choice":choice, "questions":["The lead should handle this brief."]})
             );
             return Ok(6);
@@ -628,6 +643,8 @@ fn execute(
             Ok(driver) => Box::new(driver),
             Err(e) => Box::new(FailedWorker(Some(e))),
         }
+    } else if meta.agent == "claude" {
+        Box::new(claude::Claude::default())
     } else if meta.agent == "copilot" {
         Box::new(copilot::Copilot)
     } else if meta.agent == "opencode" {
@@ -848,7 +865,8 @@ fn commit_task(meta: &Meta, brief: &Brief) -> Res<()> {
     git::commit(cwd, &brief.subject(&meta.task))
 }
 
-fn review(home: &Path, task: &str, by: String) -> Res<i32> {
+fn review(home: &Path, task: &str, by: Option<String>, caller: Option<String>) -> Res<i32> {
+    claude::guard_depth()?;
     let source = home.join("tasks").join(task);
     let _source_lock = Lock::acquire(&source)?;
     let mut meta: Meta = paths::read_json(&source.join("meta.json"))?;
@@ -859,6 +877,20 @@ fn review(home: &Path, task: &str, by: String) -> Res<i32> {
     }
     let original = Brief::parse(fs::read_to_string(source.join("brief.md"))?)?;
     classify_meta(&mut meta, &original)?;
+    let by = match by {
+        Some(reviewer) => reviewer,
+        None => {
+            fresh_usage(home);
+            let resolved = route::resolve_caller(caller.as_deref());
+            let usage = quota::Usage::cached(home);
+            route::default_reviewer(
+                &meta.agent,
+                resolved.as_deref(),
+                &usage,
+                meta.difficulty.clamp(1, 4),
+            )?
+        }
+    };
     let cwd = Path::new(&meta.worktree);
     if !git::run(cwd, &["status", "--porcelain"])?.trim().is_empty() {
         return Err(Error::usage("commit or fix task changes before reviewing"));
@@ -873,10 +905,6 @@ fn review(home: &Path, task: &str, by: String) -> Res<i32> {
     meta.agent = by;
     // The reviewer's strongest model and highest effort, whatever the task's difficulty.
     let (model, effort) = if meta.agent == "agy" {
-        // agy::choose(agy::MODELS[0], None)
-        // agy::choose(agy::GEMINI, None) // Gemini by default (user 2026-11-12)
-        // A review is judgement work: Argon while its bucket allows, else Hydrogen (agy.rs).
-        // Since 2026-11-18: Argon, else Neon, else Hydrogen, as for every task.
         let usage = quota::Usage::cached(home);
         let d = meta.difficulty.clamp(1, 4);
         agy::policy(
@@ -884,8 +912,9 @@ fn review(home: &Path, task: &str, by: String) -> Res<i32> {
             |model| route::agy_allowed(&usage, model, d),
             |model| route::agy_balanced(&usage, model),
         )
+    } else if meta.agent == "claude" {
+        (claude::MODEL.into(), Some(claude::EFFORT.into()))
     } else {
-        // (codex::MODEL.into(), Some(codex::EFFORT.into()))
         let (model, effort) = quota::Usage::cached(home).codex_model();
         (model, Some(effort))
     };

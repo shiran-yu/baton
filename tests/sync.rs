@@ -935,3 +935,53 @@ fn agy_stages_claude_native_skills_with_their_files() {
     assert!(text.contains("native agy: installed"), "{text}");
     assert!(text.contains("rootonly agy: up to date"), "{text}");
 }
+
+#[test]
+fn sync_prefers_newer_local_baton_plugin_and_hook_adapt_sets_caller() {
+    let f = Fixture::new();
+    f.inventory();
+    // Add baton@my-develop-plugins at 0.1.20 in Claude's inventory, and a newer 0.2.0 local copy under $BATON_HOME/src/plugins/baton.
+    let mut inv = f.read_json("claude/installed_plugins.json");
+    inv["plugins"]["baton@my-develop-plugins"] = json!([
+        {"installPath": f.dir.join("sources/baton-old"), "version": "0.1.20"}
+    ]);
+    f.write_json("claude/installed_plugins.json", &inv);
+    f.write_json(
+        "sources/baton-old/.claude-plugin/plugin.json",
+        &json!({"name": "baton", "version": "0.1.20", "description": "Old baton"}),
+    );
+    f.write_json(
+        "state/src/plugins/baton/.claude-plugin/plugin.json",
+        &json!({"name": "baton", "version": "0.2.0", "description": "Bidirectional baton"}),
+    );
+    f.write(
+        "state/src/plugins/baton/agents/claude.md",
+        include_str!("../plugins/baton/agents/claude.md"),
+    );
+
+    let out = f.call(&["sync", "--to", "agy", "--only", "baton"]);
+    success(&out);
+    assert!(String::from_utf8(out.stdout).unwrap().contains("baton agy: installed"));
+    assert_eq!(
+        f.read_json("state/agy-plugins/baton/.baton-sync.json")["version"],
+        "0.2.0"
+    );
+    let claude_agent =
+        fs::read_to_string(f.dir.join("state/agy-plugins/baton/agents/claude.md")).unwrap();
+    assert!(claude_agent.contains("name: claude\n"), "{claude_agent}");
+    assert!(claude_agent.contains("model: inherit\n"), "{claude_agent}");
+    assert!(claude_agent.contains("  - run_command\n"), "{claude_agent}");
+    assert!(!claude_agent.contains("color:"), "{claude_agent}");
+    // Claude's own installed cache copy was not modified.
+    assert!(!f.dir.join("sources/baton-old/agents/claude.md").exists());
+
+    // hook-adapt passes BATON_CALLER=<host> to adapted hooks.
+    let probe = f.script("caller-probe", "cat >/dev/null; printf 'caller=%s\\n' \"$BATON_CALLER\"");
+    let out = parsed(&f.hook(
+        "agy",
+        "UserPromptSubmit",
+        &[probe.to_str().unwrap()],
+        &json!({"invocationNum": 0}),
+    ));
+    assert_eq!(out["injectSteps"][0]["ephemeralMessage"], "caller=agy");
+}

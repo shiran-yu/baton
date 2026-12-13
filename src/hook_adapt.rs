@@ -123,7 +123,7 @@ fn shell_words(text: &str) -> Vec<String> {
     words
 }
 
-fn execute(command: &[String], input: &Value) -> Res<Output> {
+fn execute(command: &[String], input: &Value, host: &str) -> Res<Output> {
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..])
         .stdin(Stdio::piped())
@@ -131,6 +131,9 @@ fn execute(command: &[String], input: &Value) -> Res<Output> {
         .stderr(Stdio::piped());
     if let Some(root) = plugin_root(command) {
         cmd.env("CLAUDE_PLUGIN_ROOT", root);
+    }
+    if std::env::var_os("BATON_CALLER").is_none() {
+        cmd.env("BATON_CALLER", host);
     }
     let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
@@ -198,7 +201,7 @@ fn adapt(options: &Options) -> Res<(Option<Value>, i32)> {
     } else {
         input
     };
-    let result = execute(&options.command, &input)?;
+    let result = execute(&options.command, &input, &options.host)?;
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     if options.host == "codex" && result.status.code() == Some(2) {

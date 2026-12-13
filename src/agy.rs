@@ -571,6 +571,7 @@ impl Agy {
             command.arg("--add-dir").arg(&meta.worktree);
         }
         codex::scrub(&mut command, &meta.task);
+        command.env("BATON_WORKER", "agy");
         command.env(GATE_ENV, tools(meta).join(","));
         if let Some(value) = std::env::var_os("XDG_CONFIG_HOME") {
             command.env("XDG_CONFIG_HOME", value);

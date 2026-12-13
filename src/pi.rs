@@ -279,7 +279,7 @@ impl Worker for Pi {
         if meta.branch.is_empty() {
             checked.push(Path::new(&meta.worktree));
         }
-        guard(&checked).map_err(|e| Error::usage(e))?;
+        guard(&checked).map_err(Error::usage)?;
         if resume && meta.thread_id.is_none() {
             return Err(Error::usage("task has no pi session"));
         }
@@ -308,6 +308,7 @@ impl Worker for Pi {
             .arg(dir.join("pi-sessions"))
             .args(["--session-id", &meta.task]);
         codex::scrub(&mut command, &meta.task);
+        command.env("BATON_WORKER", "pi");
         command.env("TMPDIR", &tmp);
         let mut child = codex::WorkerProcess(
             command

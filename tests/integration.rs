@@ -62,6 +62,32 @@ impl Fixture {
     }
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_baton"));
+        // Clear inherited CLI host markers so tests are deterministic whether run from Claude,
+        // agy, Codex, pi, or a plain shell.
+        for var in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SESSION_ID",
+            "ANTIGRAVITY_AGENT",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_SESSION_ID",
+            "ANTIGRAVITY_CLI",
+            "AGY_CONVERSATION_ID",
+            "AGY_SESSION_ID",
+            "AGY_AGENT",
+            "GEMINI_CLI",
+            "CODEX_THREAD_ID",
+            "CODEX_SANDBOX",
+            "CODEX_SESSION_ID",
+            "CODEX_CLI",
+            "PI_SESSION_ID",
+            "PI_AGENT",
+            "BATON_CALLER",
+            "BATON_WORKER",
+            "BATON_DEPTH",
+        ] {
+            cmd.env_remove(var);
+        }
         // agy runs write baton's hook into ~/.gemini/config/hooks.json; keep tests off the real one.
         cmd.current_dir(&self.repo)
             .env("HOME", self.dir.join("user-home"))
@@ -1836,4 +1862,299 @@ fn agy_gate_and_silent_guards() {
     assert_eq!(call(&["agy-gate"], None), "allow");
     assert_eq!(call(&["agy-gate"], Some("read_file,finish")), "deny");
     assert_eq!(call(&["agy-gate"], Some("run_command,finish")), "allow");
+}
+
+fn write_fake_claude(dir: &Path) -> PathBuf {
+    let fake = dir.join("fake-claude");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+taskdir="$TMPDIR/claude-trace-$BATON_TASK"
+mkdir -p "$taskdir"
+printf '%s\n' "$@" > "$taskdir/argv"
+env > "$taskdir/env"
+cat > "$taskdir/prompt"
+if grep -q FAKE_CLAUDE_LIMIT "$taskdir/prompt"; then
+  echo '{"type":"system","subtype":"init","session_id":"cc-sess-limit","model":"opus"}'
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"cc-sess-limit","result":"You'\''ve hit your limit · resets 5pm (UTC)"}'
+  exit 1
+fi
+if grep -q FAKE_CLAUDE_READ "$taskdir/prompt" || grep -qx 'dontAsk' "$taskdir/argv"; then
+  echo '{"type":"system","subtype":"init","session_id":"cc-sess-read","model":"opus"}'
+  echo '{"type":"assistant","session_id":"cc-sess-read","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"README"}}],"usage":{"input_tokens":50,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":15}}}'
+  echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cc-sess-read","num_turns":1,"total_cost_usd":0.01,"result":"Read complete. {\"status\":\"done\",\"notes\":\"README says initial\",\"questions\":[]}","usage":{"input_tokens":50,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":20}}'
+  exit 0
+fi
+mkdir -p src
+echo "claude-line" >> src/output.txt
+echo '{"type":"system","subtype":"init","session_id":"cc-sess-edit","model":"opus"}'
+echo '{"type":"assistant","session_id":"cc-sess-edit","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"src/output.txt"}}],"usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":200,"output_tokens":30}}}'
+echo '{"type":"result","subtype":"success","is_error":false,"session_id":"cc-sess-edit","num_turns":1,"total_cost_usd":0.02,"result":"Done. {\"status\":\"done\",\"notes\":\"wrote src/output.txt\",\"questions\":[]}","usage":{"input_tokens":120,"cache_creation_input_tokens":80,"cache_read_input_tokens":300,"output_tokens":45}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fake
+}
+
+#[test]
+fn claude_worker_edit_read_fix_depth_and_quota() {
+    let f = Fixture::new();
+    let fake = write_fake_claude(&f.dir);
+    let claude = |args: &[&str]| {
+        f.command()
+            .env("BATON_CLAUDE", &fake)
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_ENTRYPOINT", "cli")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Edit mode: isolated worktree, stream-json parsing, env scrubbing (CLAUDECODE removed, BATON_WORKER=claude, BATON_DEPTH=1).
+    let brief = f.brief("cc-edit", "Write one file", "test -f src/output.txt");
+    let out = claude(&["run", "claude", "--task", "cc-edit", "--brief", brief.to_str().unwrap(), "--json"]);
+    code(&out, 0);
+    let r = json(&out);
+    assert_eq!(r["agent"], "claude");
+    assert_eq!(r["model"], "opus");
+    assert_eq!(r["effort"], "xhigh");
+    assert_eq!(r["verified"], true);
+    assert_eq!(r["notes"], "wrote src/output.txt");
+    assert_eq!(r["tokens"], serde_json::json!({"input": 500, "cached": 300, "output": 45}));
+    let trace = f.dir.join("claude-trace-cc-edit");
+    let argv = fs::read_to_string(trace.join("argv")).unwrap();
+    for part in [
+        "-p\n",
+        "--output-format\nstream-json\n",
+        "--verbose\n",
+        "--no-session-persistence\n",
+        "--model\nopus\n",
+        "--effort\nxhigh\n",
+        "--permission-mode\nbypassPermissions\n",
+    ] {
+        assert!(argv.contains(part), "missing {part}: {argv}");
+    }
+    let env = fs::read_to_string(trace.join("env")).unwrap();
+    assert!(env.contains("BATON_WORKER=claude\n"), "{env}");
+    assert!(env.contains("BATON_DEPTH=1\n"), "{env}");
+    assert!(!env.contains("CLAUDECODE="), "CLAUDECODE leaked: {env}");
+    assert!(!env.contains("CLAUDE_CODE_ENTRYPOINT="), "{env}");
+    assert!(!env.contains("should-be-removed"), "{env}");
+    assert_eq!(f.read("cc-edit", "meta.json")["thread_id"], "cc-sess-edit");
+
+    // 2. Explicit `baton fix` starts a fresh turn with brief + fix notes + diff.
+    let notes = f.dir.join("cc-fix.md");
+    fs::write(&notes, "Append another line.").unwrap();
+    code(&claude(&["fix", "cc-edit", "--notes", notes.to_str().unwrap(), "--json"]), 0);
+    let fix_prompt = fs::read_to_string(trace.join("prompt")).unwrap();
+    assert!(fix_prompt.contains("Fix notes:\nAppend another line."));
+    assert!(fix_prompt.contains("Current diff:"));
+    code(&f.call(&["accept", "cc-edit"]), 0);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("src/output.txt")).unwrap(),
+        "claude-line\nclaude-line\n"
+    );
+
+    // 3. Read mode: strictly read-only tools and dontAsk permissions.
+    let read_brief = f.brief("cc-read", "FAKE_CLAUDE_READ", "true");
+    let out = claude(&[
+        "run", "claude", "--task", "cc-read", "--mode", "read",
+        "--brief", read_brief.to_str().unwrap(), "--json",
+    ]);
+    code(&out, 0);
+    assert_eq!(json(&out)["notes"], "README says initial");
+    let read_argv = fs::read_to_string(f.dir.join("claude-trace-cc-read/argv")).unwrap();
+    for part in [
+        "--tools\nRead,Grep,Glob\n",
+        "--allowedTools\nRead,Grep,Glob\n",
+        "--disallowedTools\nEdit,Write,MultiEdit,NotebookEdit,Bash,WebFetch,WebSearch\n",
+        "--permission-mode\ndontAsk\n",
+        "--add-dir\n",
+    ] {
+        assert!(read_argv.contains(part), "missing {part}: {read_argv}");
+    }
+    assert!(!read_argv.contains("bypassPermissions"));
+
+    // 4. Anti-recursion guard: BATON_DEPTH >= 2 is rejected before creating task state.
+    let out = f
+        .command()
+        .env("BATON_CLAUDE", &fake)
+        .env("BATON_DEPTH", "2")
+        .args(["run", "claude", "--task", "cc-nested", "--brief", brief.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("BATON_DEPTH"));
+    assert!(!f.task("cc-nested").exists());
+
+    // 5. Pre-flight quota refusal when cached Claude 7d bucket is exhausted (future reset).
+    fs::create_dir_all(&f.home).unwrap();
+    fs::write(
+        f.home.join("usage.json"),
+        serde_json::json!({
+            "fetched_at": 1,
+            "agents": [
+                {"agent": "claude", "windows": [
+                    {"agent": "claude", "window": "5h", "used": 0.0, "resets_at": 4_000_000_000_u64, "window_secs": 18000, "pace": 0.0},
+                    {"agent": "claude", "window": "7d", "used": 1.0, "resets_at": 4_000_000_000_u64, "window_secs": 604800, "pace": 1.1}
+                ]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = claude(&["run", "claude", "--task", "cc-preflight", "--mode", "read", "--brief", read_brief.to_str().unwrap(), "--json"]);
+    code(&out, 4);
+    assert!(json(&out)["notes"].as_str().unwrap().contains("claude 7d bucket exhausted"));
+    assert!(!f.dir.join("claude-trace-cc-preflight").exists());
+
+    // 6. Runtime rate-limit failure returns exit 4 and marks claude exhausted in usage.json.
+    fs::write(
+        f.home.join("usage.json"),
+        serde_json::json!({
+            "fetched_at": 1,
+            "agents": [
+                {"agent": "claude", "windows": [
+                    {"agent": "claude", "window": "5h", "used": 0.1, "resets_at": 4_000_000_000_u64, "window_secs": 18000, "pace": 0.2},
+                    {"agent": "claude", "window": "7d", "used": 0.1, "resets_at": 4_000_000_000_u64, "window_secs": 604800, "pace": 0.2}
+                ]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let lim_brief = f.brief("cc-limit", "FAKE_CLAUDE_LIMIT", "true");
+    let out = claude(&["run", "claude", "--task", "cc-limit", "--mode", "read", "--brief", lim_brief.to_str().unwrap(), "--json"]);
+    code(&out, 4);
+    let cache: Value = serde_json::from_slice(&fs::read(f.home.join("usage.json")).unwrap()).unwrap();
+    let cc = cache["agents"].as_array().unwrap().iter().find(|s| s["agent"] == "claude").unwrap();
+    assert_eq!(cc["exhausted"], true);
+}
+
+#[test]
+fn bidirectional_route_auto_and_review_across_callers() {
+    let f = Fixture::new();
+    let fake_claude = write_fake_claude(&f.dir);
+    fs::create_dir_all(&f.home).unwrap();
+    let write_cache = |cc_7d_used: f64| {
+        fs::write(
+            f.home.join("usage.json"),
+            serde_json::json!({
+                "fetched_at": 1,
+                "agents": [
+                    {"agent": "agy", "windows": [
+                        {"agent": "agy", "window": "gemini-5h", "used": 0.1, "resets_at": 4_000_000_000_u64, "window_secs": 18000, "pace": 0.2},
+                        {"agent": "agy", "window": "gemini-weekly", "used": 0.1, "resets_at": 4_000_000_000_u64, "window_secs": 604800, "pace": 0.2}
+                    ]},
+                    {"agent": "claude", "windows": [
+                        {"agent": "claude", "window": "5h", "used": 0.1, "resets_at": 4_000_000_000_u64, "window_secs": 18000, "pace": 0.2},
+                        {"agent": "claude", "window": "7d", "used": cc_7d_used, "resets_at": 4_000_000_000_u64, "window_secs": 604800, "pace": 0.2}
+                    ]},
+                    {"agent": "codex", "windows": [
+                        {"agent": "codex", "window": "5h", "used": 0.1, "resets_at": 4_000_000_000_u64, "window_secs": 18000, "pace": 0.2},
+                        {"agent": "codex", "window": "weekly", "used": 0.1, "resets_at": 4_000_000_000_u64, "window_secs": 604800, "pace": 0.2}
+                    ]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_cache(0.2);
+
+    let brief = f.brief("bidir", "Write one file", "test -f src/output.txt");
+
+    // agy caller (via env detection AND via --caller agy): routes to claude, never agy.
+    let out = f
+        .command()
+        .env("ANTIGRAVITY_AGENT", "1")
+        .args(["route", "--brief", brief.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    code(&out, 0);
+    let r = json(&out);
+    assert_eq!(r["choice"]["agent"], "claude");
+    assert_eq!(r["runner_up"]["agent"], "codex");
+
+    // `baton run auto --caller agy` actually dispatches claude worker!
+    let out = f
+        .command()
+        .env("BATON_CLAUDE", &fake_claude)
+        .args([
+            "run", "auto", "--caller", "agy", "--task", "auto-cc",
+            "--brief", brief.to_str().unwrap(), "--json",
+        ])
+        .output()
+        .unwrap();
+    code(&out, 0);
+    assert_eq!(json(&out)["agent"], "claude");
+    assert_eq!(json(&out)["verified"], true);
+
+    // Risky brief with caller=agy returns agy as lead (exit 6), never spawns claude.
+    let risky = f.brief("bidir-risk", "Read secrets", "true");
+    let out = f
+        .command()
+        .env("BATON_CLAUDE", &fake_claude)
+        .args(["run", "auto", "--caller", "agy", "--brief", risky.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    code(&out, 6);
+    assert_eq!(json(&out)["agent"], "agy");
+
+    // When CC 7d is exhausted, agy caller skips claude with clear reason and falls through to codex.
+    write_cache(1.0);
+    let out = f
+        .command()
+        .args(["route", "--caller", "agy", "--brief", brief.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    code(&out, 0);
+    let r = json(&out);
+    assert_eq!(r["choice"]["agent"], "codex");
+    let cc = r["candidates"].as_array().unwrap().iter().find(|c| c["agent"] == "claude").unwrap();
+    assert_eq!(cc["skipped"], "claude 7d bucket exhausted (0%)");
+
+    // Codex caller routes to agy first (never codex).
+    write_cache(0.2);
+    let out = f
+        .command()
+        .args(["route", "--caller", "codex", "--brief", brief.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    code(&out, 0);
+    assert_eq!(json(&out)["choice"]["agent"], "agy");
+    assert_eq!(json(&out)["runner_up"]["agent"], "claude");
+
+    // `baton review` with explicit `--by claude`, and default `--by` from agy on codex vs claude tasks.
+    code(&f.run("cx-src", "Write one file", "true"), 0);
+    let rev_cc = f
+        .command()
+        .env("BATON_CLAUDE", &fake_claude)
+        .args(["review", "cx-src", "--by", "claude"])
+        .output()
+        .unwrap();
+    code(&rev_cc, 0);
+    assert_eq!(json(&rev_cc)["agent"], "claude");
+    assert_eq!(json(&rev_cc)["model"], "opus");
+
+    // Default `--by` when called from agy on a codex task picks claude!
+    let rev_default = f
+        .command()
+        .env("BATON_CLAUDE", &fake_claude)
+        .args(["review", "cx-src", "--caller", "agy"])
+        .output()
+        .unwrap();
+    code(&rev_default, 0);
+    assert_eq!(json(&rev_default)["agent"], "claude");
+
+    // Default `--by` when called from agy on a claude task (`auto-cc`) picks codex!
+    let rev_other = f
+        .command()
+        .env("BATON_CLAUDE", &fake_claude)
+        .args(["review", "auto-cc", "--caller", "agy"])
+        .output()
+        .unwrap();
+    code(&rev_other, 0);
+    assert_eq!(json(&rev_other)["agent"], "codex");
 }

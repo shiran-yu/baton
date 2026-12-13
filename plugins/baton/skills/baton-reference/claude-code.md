@@ -6,13 +6,18 @@ sub-agents, statusline, agent-view, cross-session-messaging, plugins/*, hooks, p
 ## Headless calls (codex or agy calling the lead's model)
 
 ```
-claude -p "<prompt>" --model sonnet|opus|haiku --effort low|medium|high|xhigh|max
-  --tools "Read,Grep,Glob"            # exact tool set; "" for none
-  --strict-mcp-config --mcp-config <file>   # no user MCP servers
-  --disable-slash-commands --no-session-persistence
-  --exclude-dynamic-system-prompt-sections  # per-user context out of the cacheable prefix
-  --max-turns N --output-format json|stream-json --json-schema '<schema>'   # result in structured_output
+claude -p --model opus --effort xhigh
+  --output-format stream-json --verbose --no-session-persistence
+  --disable-slash-commands --strict-mcp-config --exclude-dynamic-system-prompt-sections
+  # read mode:
+  --tools "Read,Grep,Glob" --allowedTools "Read,Grep,Glob"
+  --disallowedTools "Edit,Write,MultiEdit,NotebookEdit,Bash,WebFetch,WebSearch"
+  --permission-mode dontAsk --permission-prompts none --add-dir <worktree>
+  # edit mode (isolated worktree):
+  --tools "Read,Grep,Glob,Edit,Write,Bash"
+  --permission-mode bypassPermissions --permission-prompts none
 ```
+(Prompt on stdin; `CLAUDECODE` removed from child env; `BATON_WORKER=claude`, `BATON_DEPTH` incremented, rejected at `>= 2`.)
 
 - `--bare` skips hooks, skills, plugins, MCP, auto memory and CLAUDE.md: the leanest start. It
   reads no OAuth or keychain, so it needs `ANTHROPIC_API_KEY`; a subscription login cannot use it.

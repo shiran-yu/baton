@@ -26,14 +26,14 @@ reads a few hundred tokens per delegated task, never a worker's transcript.
 ## 2. Commands
 
 ```
-baton run <pi|codex|agy|copilot|auto> --brief FILE [--mode edit|read] [--effort low|medium|high|xhigh]
-          [--model SLUG] [--task ID] [--base REF] [--timeout SECS] [--no-worktree] [--json]
-          [--auto-fix N] [--detach]
+baton run <pi|codex|agy|claude|copilot|auto> --brief FILE [--caller claude|agy|codex|pi|none]
+          [--mode edit|read] [--effort low|medium|high|xhigh] [--model SLUG] [--task ID]
+          [--base REF] [--timeout SECS] [--no-worktree] [--json] [--auto-fix N] [--detach]
 baton wait <task> [--max SECS]         block until the task ends or SECS pass; prints the result
                                        line, or one progress line and exit 7 while it still runs
-baton fix <task> --notes FILE          send the fix list back to the same worker (Codex resumes its
-                                       thread; agy starts fresh with the notes and the current diff)
-baton review <task> --by <codex|agy|claude>   read-only review of a task's diff
+baton fix <task> --notes FILE          send the fix list back to the same worker (Codex/pi resume
+                                       their session; agy/claude start fresh with notes + diff)
+baton review <task> [--by <codex|agy|claude>] [--caller ...]  read-only review (auto-picks a different host)
 baton accept <task> [--squash]         merge the task branch into the base branch, remove the worktree
 baton drop <task>                      remove the worktree and branch
 baton show <task> [--diff|--log|--brief]
@@ -236,14 +236,25 @@ No `--ephemeral`: the rollout under `~/.codex/sessions/` carries live `token_cou
 - Global hooks in `~/.gemini/config/hooks.json` (for example Orca's status hooks) run on every
   worker call and add process start-up time; `baton doctor` reports them.
 
-**claude** (when codex or agy call the lead's model)
+**claude** (0.2.0: first-class bidirectional worker, `src/claude.rs`)
 ```
-claude -p --model <sonnet|opus> --effort <effort> --tools "Read,Grep,Glob,Edit,Write,Bash"
-  --strict-mcp-config --disable-slash-commands --no-session-persistence
-  --exclude-dynamic-system-prompt-sections --max-turns <n>
-  --output-format stream-json --json-schema <schema>
+claude -p --output-format stream-json --verbose --no-session-persistence
+  --disable-slash-commands --strict-mcp-config --exclude-dynamic-system-prompt-sections
+  --model opus --effort xhigh
+  # edit mode (isolated worktree):
+  --tools "Read,Grep,Glob,Edit,Write,Bash" --permission-mode bypassPermissions --permission-prompts none
+  # read mode (strictly read-only):
+  --tools "Read,Grep,Glob" --allowedTools "Read,Grep,Glob"
+  --disallowedTools "Edit,Write,MultiEdit,NotebookEdit,Bash,WebFetch,WebSearch"
+  --permission-mode dontAsk --permission-prompts none --add-dir <worktree>
 ```
 `--bare` would be leaner but needs an API key; a subscription login cannot use it.
+Child environment removes `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_CODE_SESSION_ID`, sets
+`BATON_WORKER=claude`, and increments `BATON_DEPTH` (all runs refuse `BATON_DEPTH >= 2`).
+Pre-flight quota checks cached Claude 5h/7d buckets (`usage.json`) before spawning; `baton route`
+and `baton run auto` detect the calling CLI host (`--caller` overrides) and self-exclude the caller
+(agy lead: `pi -> claude -> codex -> copilot`; Codex lead: `pi -> agy -> claude -> copilot`; Claude
+lead: `pi -> agy -> codex -> copilot`).
 
 Environment: workers get a scrubbed environment (no `*_API_KEY`, `*_TOKEN`, `*_SECRET`,
 `KEYFOB*`), `HOME`, `PATH`, `LANG`, and `BATON_TASK`.

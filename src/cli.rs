@@ -13,7 +13,8 @@ pub enum Cli {
     },
     Review {
         task: String,
-        by: String,
+        by: Option<String>,
+        caller: Option<String>,
     },
     Supervise(String),
     Wait {
@@ -47,6 +48,7 @@ pub enum Cli {
         out: Option<PathBuf>,
     },
     Setup(crate::setup::Options),
+    Version,
     Help,
 }
 
@@ -66,6 +68,7 @@ pub struct Run {
     pub json: bool,
     pub task_type: Option<String>,
     pub difficulty: Option<u8>,
+    pub caller: Option<String>,
 }
 
 pub struct Route {
@@ -74,6 +77,16 @@ pub struct Route {
     pub task_type: Option<String>,
     pub difficulty: Option<u8>,
     pub json: bool,
+    pub caller: Option<String>,
+}
+
+fn parse_caller(value: String) -> Res<String> {
+    if !crate::route::CALLERS.contains(&value.as_str()) {
+        return Err(Error::usage(
+            "--caller must be claude, agy, codex, pi or none",
+        ));
+    }
+    Ok(value)
 }
 
 fn parse_type(value: String) -> Res<String> {
@@ -180,6 +193,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             }))
         }
         "--help" | "-h" | "help" => Ok(Cli::Help),
+        "--version" | "-V" => Ok(Cli::Version),
         "setup" => crate::setup::parse(args).map(Cli::Setup),
         "usage" => {
             let (mut json, mut refresh) = (false, false);
@@ -225,8 +239,12 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             // if !["codex", "agy", "copilot", "auto"].contains(&agent.as_str()) {
             //     return Err(Error::usage("worker must be codex, agy, copilot or auto"));
             // }
-            if !["codex", "agy", "opencode", "pi", "copilot", "auto"].contains(&agent.as_str()) {
-                return Err(Error::usage("worker must be pi, agy, codex, copilot or auto"));
+            if !["codex", "agy", "claude", "opencode", "pi", "copilot", "auto"]
+                .contains(&agent.as_str())
+            {
+                return Err(Error::usage(
+                    "worker must be pi, agy, claude, codex, copilot or auto",
+                ));
             }
             if agent == "opencode"
                 && !crate::worker::OPENCODE_ROUTED
@@ -239,9 +257,11 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             // Each worker's strongest model and highest effort (user 2026-10-29: reliability over cost).
             let (model, effort) = match agent.as_str() {
                 "copilot" => (crate::copilot::model(), Some("medium".into())),
-                // "agy" => (crate::agy::MODELS[0].into(), None),
-                // "agy" => (crate::agy::GEMINI.into(), None), // Gemini by default (user 2026-11-12); --model picks a Claude model
                 "agy" => (String::new(), None), // no --model: start() applies agy's model policy (agy.rs)
+                "claude" => (
+                    crate::claude::MODEL.into(),
+                    Some(crate::claude::EFFORT.into()),
+                ),
                 "codex" => (String::new(), None), // no --model: start() takes the best the account lists
                 // DeepSeek v4.1 Flash (free) at max, shown as "deepseek" (user 2026-11-22).
                 "opencode" => (
@@ -270,6 +290,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                 json: false,
                 task_type: None,
                 difficulty: None,
+                caller: None,
             };
             while let Some(flag) = args.next() {
                 match flag.as_str() {
@@ -278,6 +299,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                     "--difficulty" => {
                         run.difficulty = Some(parse_difficulty(value(&mut args, &flag)?)?)
                     }
+                    "--caller" => run.caller = Some(parse_caller(value(&mut args, &flag)?)?),
                     "--mode" => run.mode = value(&mut args, &flag)?,
                     "--effort" => run.effort = Some(value(&mut args, &flag)?),
                     "--model" => run.model = value(&mut args, &flag)?,
@@ -342,6 +364,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                 task_type: None,
                 difficulty: None,
                 json: false,
+                caller: None,
             };
             while let Some(flag) = args.next() {
                 match flag.as_str() {
@@ -351,6 +374,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                     "--difficulty" => {
                         route.difficulty = Some(parse_difficulty(value(&mut args, &flag)?)?)
                     }
+                    "--caller" => route.caller = Some(parse_caller(value(&mut args, &flag)?)?),
                     "--json" => route.json = true,
                     _ => return Err(Error::usage(format!("unknown option: {flag}"))),
                 }
@@ -382,25 +406,29 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
         "review" => {
             let task = value(&mut args, "task")?;
             task_id(&task)?;
-            let mut by = String::new();
+            let mut by: Option<String> = None;
+            let mut caller: Option<String> = None;
             while let Some(flag) = args.next() {
                 match flag.as_str() {
-                    "--by" => by = value(&mut args, &flag)?,
+                    "--by" => by = Some(value(&mut args, &flag)?),
+                    "--caller" => caller = Some(parse_caller(value(&mut args, &flag)?)?),
                     // Reviews already print only the final result JSON.
                     "--json" => {}
                     _ => {
                         return Err(Error::usage(
-                            "usage: baton review <task> --by <codex|agy> [--json]",
+                            "usage: baton review <task> [--by <codex|agy|claude>] [--caller <claude|agy|codex|pi|none>] [--json]",
                         ))
                     }
                 }
             }
-            if !["codex", "agy"].contains(&by.as_str()) {
-                return Err(Error::usage(
-                    "usage: baton review <task> --by <codex|agy> [--json]",
-                ));
+            if let Some(ref reviewer) = by {
+                if !["codex", "agy", "claude"].contains(&reviewer.as_str()) {
+                    return Err(Error::usage(
+                        "usage: baton review <task> [--by <codex|agy|claude>] [--caller <claude|agy|codex|pi|none>] [--json]",
+                    ));
+                }
             }
-            Ok(Cli::Review { task, by })
+            Ok(Cli::Review { task, by, caller })
         }
         "wait" | "__supervise" => {
             let task = value(&mut args, "task")?;
@@ -483,5 +511,81 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             Ok(command)
         }
         _ => Err(Error::usage(format!("unknown command: {cmd}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Res<Cli> {
+        parse(list.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn claude_run_review_caller_and_version_parsing() {
+        assert!(matches!(args(&["--version"]).unwrap(), Cli::Version));
+        assert!(matches!(args(&["-V"]).unwrap(), Cli::Version));
+
+        match args(&["run", "claude", "--brief", "b.md"]).unwrap() {
+            Cli::Run(r) => {
+                assert_eq!(r.agent, "claude");
+                assert_eq!(r.model, crate::claude::MODEL);
+                assert_eq!(r.effort.as_deref(), Some(crate::claude::EFFORT));
+                assert_eq!(r.mode, "edit");
+                assert_eq!(r.caller, None);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        match args(&[
+            "run",
+            "auto",
+            "--brief",
+            "b.md",
+            "--caller",
+            "agy",
+            "--mode",
+            "read",
+        ])
+        .unwrap()
+        {
+            Cli::Run(r) => {
+                assert_eq!(r.agent, "auto");
+                assert_eq!(r.caller.as_deref(), Some("agy"));
+                assert_eq!(r.mode, "read");
+            }
+            _ => panic!("expected Run"),
+        }
+
+        match args(&["route", "--brief", "b.md", "--caller", "codex", "--json"]).unwrap() {
+            Cli::Route(r) => {
+                assert_eq!(r.caller.as_deref(), Some("codex"));
+                assert!(r.json);
+            }
+            _ => panic!("expected Route"),
+        }
+
+        assert!(args(&["route", "--brief", "b.md", "--caller", "bogus"]).is_err());
+
+        match args(&["review", "t-1", "--by", "claude"]).unwrap() {
+            Cli::Review { task, by, caller } => {
+                assert_eq!(task, "t-1");
+                assert_eq!(by.as_deref(), Some("claude"));
+                assert_eq!(caller, None);
+            }
+            _ => panic!("expected Review"),
+        }
+
+        match args(&["review", "t-1", "--caller", "agy"]).unwrap() {
+            Cli::Review { task, by, caller } => {
+                assert_eq!(task, "t-1");
+                assert_eq!(by, None);
+                assert_eq!(caller.as_deref(), Some("agy"));
+            }
+            _ => panic!("expected Review"),
+        }
+
+        assert!(args(&["review", "t-1", "--by", "copilot"]).is_err());
     }
 }

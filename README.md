@@ -115,6 +115,7 @@ implemented by Codex in its own worktree, verified by baton and reviewed before 
 | agy chain Carbon (`gemini-4-carbon` at `high`), Neon, Hydrogen (Google AI Pro, agy 1.5.21: Argon and Flash are Enterprise-only and left the chain) | done; replaced 2026-12-05 |
 | agy chain per task type (0.1.16): code writing on Claude Opus 5.5, review and research on Carbon, docs/mechanical/test on Hydrogen low; a tier whose buckets are under 25 % yields to the other group (Gemini vs 3p) | done; replaced 2026-12-12 |
 | agy chain (0.1.20): every task runs Gemini 4 Neon at `xhigh` until Gemini quota is spent, then Claude Opus 5.5 at its highest listed effort (`BALANCE = 0.0`) | done |
+| Bidirectional CLI-to-CLI delegation & `claude` worker (0.2.0): `baton run claude` (`claude -p --output-format stream-json --verbose --no-session-persistence`, `opus` at `xhigh`, edit worktree vs strictly read-only tools, `BATON_DEPTH < 2` anti-recursion guard, pre-flight Claude 5h/7d quota gate), `baton review [--by claude]` (auto-picks a reviewer on a different host), host-aware self-excluding `route`/`auto`/`statusline hint` (`--caller claude\|agy\|codex\|pi\|none`), and `agents/claude.md` relay | done |
 | `baton setup` and release binaries for macOS and Linux (x86_64, arm64) | done; first tagged release pending |
 | Live token counts and quota for Codex while it works; quota and auth failures stop routing to that agent | done |
 
