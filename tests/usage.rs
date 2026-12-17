@@ -740,6 +740,66 @@ fn exhausted_source_survives_cache_expiry_until_explicit_refresh() {
 }
 
 #[test]
+fn claude_exhausted_clears_automatically_when_window_rolls_over() {
+    let f = Fixture::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let old_reset = now - 60;
+    let new_reset = now + 18_000;
+    let weekly_reset = now + 200_000;
+    let store_path = f.dir.join("store/account.json");
+    // 1. Seed a freshly-exhausted Claude 5h window whose reset time just passed (within 300s cache TTL).
+    let mut snapshot = f.usage(true);
+    snapshot["fetched_at"] = json!(old_reset - 30);
+    let claude = snapshot["agents"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["agent"] == "claude")
+        .unwrap();
+    claude["exhausted"] = json!(true);
+    claude["error"] = json!("You've hit your 5-hour limit");
+    claude["windows"] = json!([
+        {"agent": "claude", "window": "5h", "used": 0.99, "resets_at": old_reset, "window_secs": 18000, "pace": 1.0},
+        {"agent": "claude", "window": "7d", "used": 0.46, "resets_at": weekly_reset, "window_secs": 604800, "pace": 0.8}
+    ]);
+    fs::write(f.dir.join("state/usage.json"), snapshot.to_string()).unwrap();
+
+    // 2. Live store rolls 5h forward, while 7d is STILL at 99% -> must keep exhausted mark.
+    fs::write(
+        &store_path,
+        json!({
+            "organizationName": "Example Org",
+            "seenAt": now,
+            "usage": {"fh": 4, "fh_reset": new_reset, "sd": 99, "sd_reset": weekly_reset, "fetched_at": now}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let still_capped = f.usage(false);
+    assert_eq!(source(&still_capped, "claude")["exhausted"], true);
+
+    // 3. Re-seed pre-reset exhausted cache, now with 7d at 47% -> non-refresh read bypasses TTL and clears exhausted.
+    fs::write(f.dir.join("state/usage.json"), snapshot.to_string()).unwrap();
+    fs::write(
+        &store_path,
+        json!({
+            "organizationName": "Example Org",
+            "seenAt": now,
+            "usage": {"fh": 4, "fh_reset": new_reset, "sd": 47, "sd_reset": weekly_reset, "fetched_at": now}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let recovered = f.usage(false);
+    assert!(source(&recovered, "claude")["exhausted"].is_null());
+    assert!(source(&recovered, "claude")["error"].is_null());
+    assert!((source(&recovered, "claude")["windows"][0]["used"].as_f64().unwrap() - 0.04).abs() < 1e-6);
+}
+
+#[test]
 fn copilot_gh_failure_and_missing_binary_are_isolated() {
     let f = Fixture::new();
     f.script("gh", "exit 1");

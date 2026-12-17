@@ -548,6 +548,9 @@ pub fn parse_claude(v: &Value, now: u64) -> Res<Source> {
 fn claude() -> Res<Source> {
     let dir = std::env::var_os("BATON_CLAUDE_STORE")
         .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR").map(|d| PathBuf::from(d).join("usage-accounts"))
+        })
         .unwrap_or_else(|| user_home().join(".claude/usage-accounts"));
     // Never propagate store contents or parser errors: these files can contain credentials.
     let entries = fs::read_dir(dir).map_err(|_| Error::new(1, "Claude usage store unavailable"))?;
@@ -712,10 +715,47 @@ pub fn mark_exhausted(home: &Path, agent: &str, message: &str) -> Res<()> {
     paths::write_json(&path, &cache)
 }
 
+/// True when a fresh error-free read shows a metered window rolled past its cached reset time
+/// (strictly newer `resets_at` and below the cap) while no other window remains at the cap on the
+/// same cycle.
+fn window_rolled_over(previous: &Value, current: &Source) -> bool {
+    if current.error.is_some() || current.windows.is_empty() {
+        return false;
+    }
+    let Some(old_windows) = previous["windows"].as_array() else {
+        return false;
+    };
+    let rolled = current.windows.iter().any(|cw| {
+        cw.used < 0.95
+            && old_windows.iter().any(|ow| {
+                ow["window"].as_str() == Some(cw.window.as_str())
+                    && ow["resets_at"]
+                        .as_u64()
+                        .is_some_and(|old_r| old_r > 0 && cw.resets_at > old_r)
+            })
+    });
+    if !rolled {
+        return false;
+    }
+    !current.windows.iter().any(|cw| {
+        cw.used >= 0.99
+            && old_windows.iter().any(|ow| {
+                ow["window"].as_str() == Some(cw.window.as_str())
+                    && ow["resets_at"].as_u64() == Some(cw.resets_at)
+            })
+    })
+}
+
 pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
     if !refresh {
         if let Some(snapshot) = cache(home) {
-            if paths::now().saturating_sub(snapshot.fetched_at) < 300 {
+            let now = paths::now();
+            let reset_crossed = snapshot
+                .agents
+                .iter()
+                .flat_map(|a| a.windows.iter())
+                .any(|w| w.resets_at > snapshot.fetched_at && w.resets_at <= now);
+            if !reset_crossed && now.saturating_sub(snapshot.fetched_at) < 300 {
                 // if snapshot.agents.iter().any(|a| a.agent == "copilot") {
                 // A cache from before opencode joined is read again.
                 if ["copilot", "opencode", "pi"]
@@ -793,7 +833,7 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
             {
                 continue;
             }
-            if source["exhausted"] == true {
+            if source["exhausted"] == true && !window_rolled_over(source, current) {
                 *current = serde_json::from_value(source.clone()).unwrap_or_else(|_| Source {
                     agent: current.agent.clone(),
                     error: source["error"].as_str().map(String::from),
