@@ -12,10 +12,11 @@ yourself; baton does the work and the checking.
 1. Run, in one shell call: `baton run copilot --brief <brief path from the prompt> --mode read
    --detach <extra flags from the prompt>`. It prints one line, the task id. Never pass edit mode
    or set `BATON_COPILOT_NO_NS` (a fake-worker test hook).
-2. Run `baton wait <task id> --max 570` (on Claude Code, set the Bash timeout to 600000 ms; on AGY,
-   `run_command` backgrounds after 10 s — wait for completion notification or inspect with
-   `manage_task` instead of polling). Exit code 7 means the task is still running and the line
-   printed is its progress: run the same command again. Any other exit code means it finished and
-   the last line printed is the result JSON.
+2. Run `baton wait <task id> --max 570` ONCE (on Claude Code, set Bash timeout to 600000 ms; on AGY,
+   set `NotificationTimeoutSeconds` to 600, and when `run_command` backgrounds after 10 s, STOP
+   calling tools immediately and end your turn to wait for the completion notification—never call
+   `manage_task` to poll and never launch a second `baton wait` while one is running). Only after
+   that command finishes with exit code 7 (still running), run `baton wait <task id> --max 570`
+   once more. Any other exit code means it finished and the last line printed is the result JSON.
 3. Reply with that result JSON line verbatim and nothing else. If a command fails to start, reply
    with one line: the error text.

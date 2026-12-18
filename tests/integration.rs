@@ -1956,14 +1956,25 @@ fn claude_worker_edit_read_fix_depth_and_quota() {
         "claude-line\nclaude-line\n"
     );
 
-    // 3. Read mode: strictly read-only tools and dontAsk permissions.
+    // 3. Read mode: strictly read-only tools and dontAsk permissions, and pre-existing dirty
+    // files in the live git repo must NEVER be reported as out_of_scope or trigger auto-fix.
+    fs::write(f.repo.join("unrelated_dirty.txt"), "dirty-before-read\n").unwrap();
     let read_brief = f.brief("cc-read", "FAKE_CLAUDE_READ", "true");
     let out = claude(&[
         "run", "claude", "--task", "cc-read", "--mode", "read",
         "--brief", read_brief.to_str().unwrap(), "--json",
     ]);
     code(&out, 0);
-    assert_eq!(json(&out)["notes"], "README says initial");
+    let read_res = json(&out);
+    assert_eq!(read_res["notes"], "README says initial");
+    assert_eq!(read_res["verified"], true);
+    assert_eq!(read_res["files_changed"], serde_json::json!([]));
+    assert_eq!(read_res["out_of_scope"], serde_json::json!([]));
+    assert_eq!(read_res["rounds"], 0);
+    assert!(!f.task("cc-read").join("fix-1.md").exists());
+    let read_meta = f.read("cc-read", "meta.json");
+    assert_eq!(read_meta["auto_fix"], 0);
+    let _ = fs::remove_file(f.repo.join("unrelated_dirty.txt"));
     let read_argv = fs::read_to_string(f.dir.join("claude-trace-cc-read/argv")).unwrap();
     for part in [
         "--tools\nRead,Grep,Glob\n",

@@ -23,9 +23,10 @@ pub fn run(
 ) -> Res<Verification> {
     let cwd = Path::new(&meta.worktree);
     progress.status.phase = "verifying".into();
-    // A read task outside git has no base commit or changes to inspect.
-    let has_git = !meta.base_commit.is_empty();
-    let worker_files = if has_git {
+    // Read tasks run in the caller's live working tree without a worktree, so pre-existing
+    // uncommitted/untracked files there are not worker edits and must not trigger out_of_scope.
+    let inspect_git = !meta.base_commit.is_empty() && meta.mode != "read";
+    let worker_files = if inspect_git {
         git::changed(cwd, &meta.base_commit)?
     } else {
         Vec::new()
@@ -57,7 +58,7 @@ pub fn run(
         }
     }
     // Inspect after acceptance as well: commands may create or modify files.
-    let files = if has_git {
+    let files = if inspect_git {
         git::changed(cwd, &meta.base_commit)?
     } else {
         Vec::new()
@@ -74,7 +75,7 @@ pub fn run(
         && (meta.mode == "read" || (!worker_files.is_empty() && !files.is_empty()))
         && out_of_scope.is_empty()
         && acceptance.iter().all(|a| a.passed);
-    let diffstat = if has_git {
+    let diffstat = if inspect_git {
         git::diffstat(cwd, &meta.base_commit, files.len())?
     } else {
         String::new()

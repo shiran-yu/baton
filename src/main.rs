@@ -511,7 +511,7 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
         agent: run.agent,
         model: run.model,
         effort: run.effort.unwrap_or_default(),
-        mode: run.mode,
+        mode: run.mode.clone(),
         task_type: class.task_type,
         difficulty: class.difficulty,
         base: run.base,
@@ -523,7 +523,7 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
         thread_id: None,
         timeout: run.timeout,
         rounds: 0,
-        auto_fix: run.auto_fix,
+        auto_fix: if run.mode == "read" { 0 } else { run.auto_fix },
         closed: false,
     };
     paths::write_json(&dir.join("meta.json"), &meta)?;
@@ -709,6 +709,7 @@ fn execute(
             || !outcome.success
             || !["done", "partial"].contains(&worker.status.as_str())
             || meta.agent == "copilot"
+            || meta.mode == "read"
             || fixes >= meta.auto_fix
         {
             break (outcome, worker, verification);
