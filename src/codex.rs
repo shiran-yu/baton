@@ -230,6 +230,11 @@ pub fn run(
     }
     command.args(["--json", "-"]);
     scrub(&mut command, &meta.task);
+    if let Some(prepared) = crate::worktree_env::load_prepared(dir) {
+        for (k, v) in prepared.envs {
+            command.env(k, v);
+        }
+    }
     command.env("BATON_WORKER", "codex");
     command
         .current_dir(&meta.worktree)
@@ -555,24 +560,26 @@ pub fn display_command(command: &str) -> String {
 }
 
 // Capture a shell's combined output to a file: no pipe can fill or hold up timeout handling.
-pub fn shell(
+pub fn shell_with_env(
     cwd: &Path,
     command: &str,
     timeout: u64,
     output: &Path,
     progress: &mut Progress,
+    extra_envs: &[(String, String)],
 ) -> Res<(bool, String)> {
     let file = fs::File::create(output)?;
-    let mut child = WorkerProcess(
-        Command::new("sh")
-            .args(["-c", command])
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(file.try_clone()?)
-            .stderr(file)
-            .process_group(0)
-            .spawn()?,
-    );
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .process_group(0);
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    let mut child = WorkerProcess(cmd.spawn()?);
     let start = Instant::now();
     let mut timed_out = false;
     let passed = loop {

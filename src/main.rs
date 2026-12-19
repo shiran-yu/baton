@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod acp;
 mod agy;
 mod brief;
 mod claude;
@@ -7,6 +8,7 @@ mod cli;
 mod codex;
 mod copilot;
 mod doctor;
+mod gc;
 mod git;
 mod hook_adapt;
 mod ledger;
@@ -24,6 +26,7 @@ mod sync;
 mod usage;
 mod verify;
 mod worker;
+mod worktree_env;
 
 use crate::{brief::Brief, cli::Cli, result::Meta, status::Progress};
 use std::{
@@ -72,7 +75,7 @@ struct Lock(PathBuf);
 impl Lock {
     fn acquire(dir: &Path) -> Res<Self> {
         let path = dir.join("active.lock");
-        let _file = fs::OpenOptions::new()
+        let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&path)
@@ -81,7 +84,22 @@ impl Lock {
                     "cannot lock task (another operation may be active): {e}"
                 ))
             })?;
+        use std::io::Write;
+        if let Err(e) = write!(file, "{}\n", std::process::id()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e.into());
+        }
         Ok(Self(path))
+    }
+    fn adopt(dir: &Path) -> Res<Self> {
+        let path = dir.join("active.lock");
+        if !path.exists() {
+            return Err(Error::usage("supervisor requires a prepared task lock"));
+        }
+        let lock = Self(path);
+        fs::write(&lock.0, format!("{}\n", std::process::id()))?;
+        Ok(lock)
     }
 }
 impl Drop for Lock {
@@ -137,7 +155,7 @@ fn dispatch(cli: Cli) -> Res<i32> {
         return Ok(0);
     }
     if let Cli::Help = cli {
-        println!("baton run <pi|agy|claude|codex|copilot|auto> --brief FILE [--caller claude|agy|codex|pi|none] [--type T] [--difficulty N] [--mode edit|read] [--effort low|medium|high|xhigh] [--model SLUG] [--task ID] [--base REF] [--timeout SECS] [--no-worktree] [--json] [--auto-fix N] [--detach]\nbaton route --brief FILE [--caller claude|agy|codex|pi|none] [--mode edit|read] [--type T] [--difficulty N] [--json]\nbaton scorecard [--since DAYS] [--json]\nbaton review <task> [--by <codex|agy|claude>] [--caller claude|agy|codex|pi|none]\nbaton wait <task> [--max SECS]\nbaton fix <task> --notes FILE\nbaton ps [--json]\nbaton show <task> [--diff|--log|--brief]\nbaton accept <task> [--squash]\nbaton drop <task>\nbaton usage [--json] [--refresh]\nbaton statusline <line|hint|subagent>\nbaton doctor [--quick | --scan --out DIR]\nbaton setup [--plan [--json] | --apply ID[,ID...] [--yes]]\nbaton sync [--dry-run] [--to codex,agy,copilot,opencode] [--only NAME[,NAME]] [--include-trading] [--all] [--prune]\nbaton hook-adapt --from <agy|codex> --event <ClaudeEvent> [--mcp-matcher <REGEX>] [--timeout SECS] -- CMD [ARGS...]\nbaton --version");
+        println!("baton run <pi|agy|claude|codex|copilot|acp|auto> --brief FILE [--caller claude|agy|codex|pi|none] [--type T] [--difficulty N] [--mode edit|read] [--effort low|medium|high|xhigh] [--model SLUG] [--acp] [--acp-cmd CMD] [--task ID] [--base REF] [--timeout SECS] [--no-worktree] [--json] [--auto-fix N] [--detach]\nbaton route --brief FILE [--caller claude|agy|codex|pi|none] [--mode edit|read] [--type T] [--difficulty N] [--json]\nbaton scorecard [--since DAYS] [--json]\nbaton review <task> [--by <codex|agy|claude>] [--caller claude|agy|codex|pi|none]\nbaton wait <task> [--max SECS]\nbaton fix <task> --notes FILE\nbaton ps [--json]\nbaton show <task> [--diff|--log|--brief]\nbaton accept <task> [--squash] [--rebase-verify]\nbaton drop <task>\nbaton gc [--dry-run] [--json]\nbaton usage [--json] [--refresh]\nbaton statusline <line|hint|subagent>\nbaton doctor [--quick | --scan --out DIR]\nbaton setup [--plan [--json] | --apply ID[,ID...] [--yes]]\nbaton sync [--dry-run] [--to codex,agy,copilot,opencode] [--only NAME[,NAME]] [--include-trading] [--all] [--prune]\nbaton hook-adapt --from <agy|codex> --event <ClaudeEvent> [--mcp-matcher <REGEX>] [--timeout SECS] -- CMD [ARGS...]\nbaton --version");
         return Ok(0);
     }
     let home = paths::home()?;
@@ -174,11 +192,9 @@ fn dispatch(cli: Cli) -> Res<i32> {
         Cli::Review { task, by, caller } => review(&home, &task, by, caller),
         Cli::Supervise(task) => {
             let dir = home.join("tasks").join(task);
-            // The parent transfers its existing lock after spawning this supervisor.
-            let _lock = Lock(dir.join("active.lock"));
-            if !_lock.0.exists() {
-                return Err(Error::usage("supervisor requires a prepared task lock"));
-            }
+            // The parent transfers its existing lock after spawning this supervisor;
+            // rewrite active.lock with the supervisor PID for exact gc liveness checks.
+            let _lock = Lock::adopt(&dir)?;
             let mut meta: Meta = paths::read_json(&dir.join("meta.json"))?;
             let brief = Brief::parse(fs::read_to_string(dir.join("brief.md"))?)?;
             supervise(&home, &dir, &mut meta, &brief, true)
@@ -193,7 +209,8 @@ fn dispatch(cli: Cli) -> Res<i32> {
             let mut meta: Meta = paths::read_json(&dir.join("meta.json"))?;
             // if meta.closed || (meta.agent == "codex" && meta.thread_id.is_none()) {
             if meta.closed
-                || (["codex", "opencode", "pi"].contains(&meta.agent.as_str())
+                || (!meta.acp
+                    && ["codex", "opencode", "pi"].contains(&meta.agent.as_str())
                     && meta.thread_id.is_none())
             {
                 return Err(Error::usage(
@@ -208,8 +225,11 @@ fn dispatch(cli: Cli) -> Res<i32> {
             let brief = Brief::parse(fs::read_to_string(dir.join("brief.md"))?)?;
             classify_meta(&mut meta, &brief)?;
             meta.rounds += 1;
-            // An explicit agy or claude fix starts a fresh session with the brief and current diff.
-            let text = if meta.agent == "agy" || meta.agent == "claude" {
+            // An explicit (non-ACP) agy or claude fix starts a fresh session with the brief and
+            // current diff. ACP tasks pass fix notes directly so Acp can attempt session/load.
+            let text = if !(meta.acp || meta.agent == "acp")
+                && (meta.agent == "agy" || meta.agent == "claude")
+            {
                 let diff = if !meta.base_commit.is_empty() {
                     git::run(
                         Path::new(&meta.worktree),
@@ -298,8 +318,13 @@ fn dispatch(cli: Cli) -> Res<i32> {
             }
             Ok(0)
         }
-        Cli::Accept { task, squash } => manage(&home, &task, Some(squash)),
+        Cli::Accept {
+            task,
+            squash,
+            rebase_verify,
+        } => manage(&home, &task, Some((squash, rebase_verify))),
         Cli::Drop(task) => manage(&home, &task, None),
+        Cli::Gc { dry_run, json } => gc::run_gc(&home, &agy_wt_root(), dry_run, json),
         Cli::Usage { json, refresh } => {
             let snapshot = usage::read(&home, refresh)?;
             if json {
@@ -406,7 +431,13 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
         return Err(Error::usage("copilot runs read briefs only"));
     }
     brief::lint(&brief.text)?;
-    if run.agent == "agy" {
+    let uses_default_agy_acp = run.agent == "acp"
+        && run.acp_cmd.is_none()
+        && std::env::var("BATON_ACP_CMD")
+            .ok()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+    if run.agent == "agy" || uses_default_agy_acp {
         // (run.model, run.effort) = agy::choose(&run.model, run.effort);
         (run.model, run.effort) = if run.model.is_empty() {
             // No --model: the policy's model for this task, gated by the cached quota; --effort wins.
@@ -491,7 +522,7 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
         String::new()
     };
     let worktree = if managed {
-        if run.agent == "agy" {
+        if run.agent == "agy" || uses_default_agy_acp {
             agy_wt_root().join(&task)
         } else {
             home.join("wt").join(&task)
@@ -506,6 +537,7 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
     } else {
         root.join(worktree)
     };
+    let acp = run.acp || run.agent == "acp";
     let mut meta = Meta {
         task,
         agent: run.agent,
@@ -525,6 +557,8 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
         rounds: 0,
         auto_fix: if run.mode == "read" { 0 } else { run.auto_fix },
         closed: false,
+        acp,
+        acp_cmd: run.acp_cmd,
     };
     paths::write_json(&dir.join("meta.json"), &meta)?;
     Progress::new(&dir, &meta, true)?;
@@ -537,7 +571,7 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
             drop(stdin);
             fs::File::open(dir.join("supervisor.stdin"))?
         };
-        Command::new(std::env::current_exe()?)
+        let child = Command::new(std::env::current_exe()?)
             .args(["__supervise", &meta.task])
             .env("BATON_HOME", home)
             .stdin(Stdio::from(stdin))
@@ -545,6 +579,14 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
             .stderr(stderr)
             .process_group(0)
             .spawn()?;
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&_lock.0)
+        {
+            use std::io::Write;
+            let _ = write!(f, "{}\n", child.id());
+        }
         std::mem::forget(_lock); // The supervisor now owns cleanup of active.lock.
         println!("{}", meta.task);
         Ok(0)
@@ -570,6 +612,13 @@ fn supervise(home: &Path, dir: &Path, meta: &mut Meta, brief: &Brief, json: bool
                     &meta.worktree,
                     &meta.base_commit,
                 ],
+            )?;
+            worktree_env::prepare(
+                home,
+                dir,
+                Path::new(&meta.repo_root),
+                Path::new(&meta.worktree),
+                &meta.task,
             )?;
         }
         execute(home, dir, meta, brief, &brief.text, false, json)
@@ -641,7 +690,28 @@ fn execute(
     paths::write_json(&dir.join("meta.json"), meta)?;
     let mut progress = Progress::new(dir, meta, json)?;
     let start = Instant::now();
-    let mut driver: Box<dyn worker::Worker> = if meta.agent == "agy" {
+    if resume && !meta.branch.is_empty() {
+        worktree_env::restore_injected_symlinks(
+            dir,
+            Path::new(&meta.repo_root),
+            Path::new(&meta.worktree),
+        )?;
+    }
+    let worktree_envs = worktree_env::load_prepared(dir)
+        .map(|p| p.envs)
+        .unwrap_or_default();
+    let mut driver: Box<dyn worker::Worker> = if meta.acp || meta.agent == "acp" {
+        match acp::Acp::new(
+            dir,
+            meta,
+            &brief.files,
+            meta.acp_cmd.as_deref(),
+            &worktree_envs,
+        ) {
+            Ok(driver) => Box::new(driver),
+            Err(e) => Box::new(FailedWorker(Some(e))),
+        }
+    } else if meta.agent == "agy" {
         match agy::Agy::new(dir, meta, &brief.files) {
             Ok(driver) => Box::new(driver),
             Err(e) => Box::new(FailedWorker(Some(e))),
@@ -677,7 +747,7 @@ fn execute(
         if !outcome.success {
             worker.status = "failed".into();
             if !outcome.error.is_empty()
-                && !(meta.agent == "agy" && worker.notes == "no structured_output")
+                && !(meta.agent == "agy" && !meta.acp && worker.notes == "no structured_output")
             {
                 worker.notes = if outcome.exhausted {
                     codex::one_line(&outcome.error)
@@ -741,7 +811,9 @@ fn execute(
         }
     }
     if !meta.branch.is_empty() {
-        if let Err(e) = commit_task(meta, brief) {
+        if let Err(e) = worktree_env::strip_injected_symlinks(dir, Path::new(&meta.worktree))
+            .and_then(|()| commit_task(meta, brief))
+        {
             worker.status = "failed".into();
             worker.notes = format!("cannot commit task changes: {e}");
             verification.verified = false;
@@ -931,6 +1003,8 @@ fn review(home: &Path, task: &str, by: Option<String>, caller: Option<String>) -
     meta.rounds = 0;
     meta.auto_fix = 0;
     meta.closed = true;
+    meta.acp = false;
+    meta.acp_cmd = None;
     let brief = Brief::parse(format!("## Goal\nReview task {task} for bugs, regressions and missing tests. Report findings with file and line references. Do not edit any files.\n## Files\nnone\n## Forbidden\nAll edits.\n## Acceptance\n\n## Context\nOriginal brief and diff are supplied in the review prompt.\n"))?;
     let input = format!(
         "{}\nOriginal brief (reference only):\n{}\n\nDiff to review:\n{diff}",
@@ -944,7 +1018,7 @@ fn review(home: &Path, task: &str, by: Option<String>, caller: Option<String>) -
     execute(home, &dir, &mut meta, &brief, &input, false, true)
 }
 
-fn manage(home: &Path, task: &str, accept: Option<bool>) -> Res<i32> {
+fn manage(home: &Path, task: &str, accept: Option<(bool, bool)>) -> Res<i32> {
     let dir = home.join("tasks").join(task);
     let _lock = Lock::acquire(&dir)?;
     let mut meta: Meta = paths::read_json(&dir.join("meta.json"))?;
@@ -954,8 +1028,17 @@ fn manage(home: &Path, task: &str, accept: Option<bool>) -> Res<i32> {
     if meta.branch.is_empty() {
         return Err(Error::usage("task has no managed worktree or branch"));
     }
-    let root = Path::new(&meta.repo_root);
-    if let Some(squash) = accept {
+    let root = PathBuf::from(&meta.repo_root);
+    let _merge_lock = if accept.is_some() {
+        Some(gc::acquire_repo_merge_lock(
+            home,
+            &root,
+            Duration::from_secs(120),
+        )?)
+    } else {
+        None
+    };
+    if let Some((squash, rebase_verify)) = accept {
         let brief = Brief::parse(fs::read_to_string(dir.join("brief.md"))?)?;
         let subject = brief.subject(task);
         if !git::run(Path::new(&meta.worktree), &["status", "--porcelain"])?
@@ -966,7 +1049,7 @@ fn manage(home: &Path, task: &str, accept: Option<bool>) -> Res<i32> {
                 "task worktree has uncommitted changes; commit or fix them before accepting",
             ));
         }
-        let current = git::run(root, &["branch", "--show-current"])?;
+        let current = git::run(&root, &["branch", "--show-current"])?;
         if meta.base_branch.is_empty() || current.trim() != meta.base_branch {
             return Err(Error::usage(format!(
                 "check out the base branch '{}' in {} before accepting",
@@ -974,18 +1057,65 @@ fn manage(home: &Path, task: &str, accept: Option<bool>) -> Res<i32> {
                 root.display()
             )));
         }
-        if !git::run(root, &["status", "--porcelain"])?
+        if !git::run(&root, &["status", "--porcelain"])?
             .trim()
             .is_empty()
         {
             return Err(Error::usage("base checkout must be clean before accepting"));
         }
+        if rebase_verify {
+            let backup = gc::rebase_task_onto_base(&mut meta)?;
+            let status_path = dir.join("status.json");
+            let prev_status = fs::read(&status_path).ok();
+            let verify_outcome = (|| -> Res<verify::Verification> {
+                worktree_env::restore_injected_symlinks(&dir, &root, Path::new(&meta.worktree))?;
+                let mut progress = Progress::new(&dir, &meta, true)?;
+                verify::run(&dir, &meta, &brief, &mut progress, false)
+            })();
+            if let Some(bytes) = prev_status {
+                let _ = fs::write(&status_path, bytes);
+            }
+            let strip_outcome =
+                worktree_env::strip_injected_symlinks(&dir, Path::new(&meta.worktree));
+            let verification = match (verify_outcome, strip_outcome) {
+                (Ok(v), Ok(())) => v,
+                (Err(e), _) | (Ok(_), Err(e)) => {
+                    let _ = gc::rollback_rebase(&mut meta, &backup);
+                    let _ = paths::write_json(&dir.join("meta.json"), &meta);
+                    return Err(e);
+                }
+            };
+            if !verification.verified {
+                gc::rollback_rebase(&mut meta, &backup)?;
+                paths::write_json(&dir.join("meta.json"), &meta)?;
+                eprintln!("baton: rebase-verify failed for {task}; rebase rolled back");
+                if verification.files.is_empty() {
+                    eprintln!("  rebased diff is empty");
+                }
+                if !verification.out_of_scope.is_empty() {
+                    eprintln!(
+                        "  out_of_scope: {}",
+                        verification.out_of_scope.join(", ")
+                    );
+                }
+                for acc in &verification.acceptance {
+                    if !acc.passed {
+                        eprintln!("  acceptance failed: {}", acc.command);
+                        if !acc.tail.trim().is_empty() {
+                            eprintln!("    {}", acc.tail.trim());
+                        }
+                    }
+                }
+                return Ok(3);
+            }
+            paths::write_json(&dir.join("meta.json"), &meta)?;
+        }
         if squash {
-            git::run(root, &["merge", "--squash", &meta.branch])?;
-            git::commit(root, &subject)?;
+            git::run(&root, &["merge", "--squash", &meta.branch])?;
+            git::commit(&root, &subject)?;
         } else {
             git::run(
-                root,
+                &root,
                 &[
                     "-c",
                     "user.name=baton",
@@ -1004,9 +1134,10 @@ fn manage(home: &Path, task: &str, accept: Option<bool>) -> Res<i32> {
             )?;
         }
     }
-    git::run(root, &["worktree", "remove", "--force", &meta.worktree])?;
+    worktree_env::teardown(home, &dir, &root, Path::new(&meta.worktree), task);
+    git::run(&root, &["worktree", "remove", "--force", &meta.worktree])?;
     if accept.is_none() {
-        git::run(root, &["branch", "-D", &meta.branch])?;
+        git::run(&root, &["branch", "-D", &meta.branch])?;
     }
     meta.closed = true;
     paths::write_json(&dir.join("meta.json"), &meta)?;

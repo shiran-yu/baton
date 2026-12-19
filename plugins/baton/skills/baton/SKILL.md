@@ -50,7 +50,7 @@ Every worker runs at its strongest model and highest effort (reliability over co
 `--model` and `--effort` always win — never lower them to save quota):
 
 - **claude** (`baton run claude`): `opus` at `xhigh` via headless `claude -p --output-format stream-json --verbose --no-session-persistence`. In `edit` mode it runs inside baton's isolated worktree with `Read,Grep,Glob,Edit,Write,Bash`; in `read` mode it is strictly confined to `Read,Grep,Glob` (`--disallowedTools Edit,Write,MultiEdit,NotebookEdit,Bash,WebFetch,WebSearch`, `--permission-mode dontAsk`). Gated by cached Claude Code 5h and 7d quotas.
-- **agy** (`baton run agy`): Gemini 4 Neon (`gemini-4-neon`) at `xhigh` until Gemini quota is spent, then Claude Opus 5.5 (`claude-opus-5-5`) at its highest listed effort (`BALANCE = 0.0`).
+- **agy** (`baton run agy`, or native ACP via `baton run agy --acp` / `baton run acp [--acp-cmd CMD]`): Gemini 4 Neon (`gemini-4-neon`) at `xhigh` until Gemini quota is spent, then Claude Opus 5.5 (`claude-opus-5-5`) at its highest listed effort (`BALANCE = 0.0`). ACP mode uses JSON-RPC 2.0 over stdio (`agy acp --stdio` by default) with warm `session/load` resume on `baton fix`.
 - **codex** (`baton run codex`): the strongest model the account lists (`gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-luna`) at its highest supported effort.
 - **pi** (`baton run pi`): `step-5` at `max` thinking (via `~/.local/share/baton/pi.json`; any repo except `qmri`/`FlowQmap`, while balance ≥ ¥5 and unexpired). Never send `qmri`/`FlowQmap` code to pi.
 - **copilot** (`baton run copilot --mode read`): read-only D1–D2 checks only, in a read-only namespace above the premium-request floor.
@@ -104,7 +104,10 @@ scope, acceptance rerun), `files_changed`, `diffstat`, `out_of_scope`, `acceptan
 `questions`, `tokens`.
 
 - `verified: true` and the diffstat fits the goal → read the diff (`baton show <task> --diff`),
-  skim for design problems the tests cannot see, then `baton accept <task>`.
+  skim for design problems the tests cannot see, then `baton accept <task>` (use
+  `baton accept <task> --rebase-verify` when merging parallel worktrees onto a moving base branch:
+  it takes a per-repo merge lock, rebases onto `base_branch`, re-runs acceptance, and rolls back
+  with exit 3 on conflict or test failure).
 - For larger diffs, get a second opinion first: `baton review <task>` (auto-picks a reviewer on a
   different host/model than the worker and caller) or explicit `--by <agy|claude|codex>`.
 - Fixable problems → write the fix list to a file and `baton fix <task> --notes <file>`. Two
@@ -112,6 +115,17 @@ scope, acceptance rerun), `files_changed`, `diffstat`, `out_of_scope`, `acceptan
 - `needs_decision` → answer the `questions` in a notes file and `baton fix`.
 - `verified: false` with `out_of_scope` → decide whether the extra files were needed; widen
   `## Files` and fix, or drop.
+- After crashes or batches of tasks, run `baton gc [--dry-run] [--json]` to mark dead tasks
+  `interrupted`, reclaim closed/orphan worktrees and stale port locks, and prune git worktrees.
+
+## Worktree environments (`.baton/worktree.toml`)
+
+Managed edit worktrees automatically hot-mount gitignored `.venv` and `node_modules` symlinks,
+share `CARGO_TARGET_DIR` when `Cargo.toml` + `target/` exist, and reserve collision-free
+`BATON_PORT` / `BATON_URL` env vars (available to setup hooks, workers, and acceptance commands).
+Override per repo with `.baton/worktree.toml` (or `.json`): `symlinks`, `copy_files`,
+`share_cargo_target`, `port_base`, `setup`, and `teardown`. Injected symlinks are excluded from
+`out_of_scope` and stripped before committing.
 
 Tell the user in one line what you delegated, to whom, and the outcome with its token count.
 

@@ -90,7 +90,8 @@ baton route --brief .baton/parser.md          # who should do it, with which mod
 baton run codex --brief .baton/parser.md      # run, verify, print the result
 baton show <task> --diff                      # read the diff
 baton fix <task> --notes .baton/fixes.md      # send fixes back to the same worker
-baton accept <task>                           # merge the task branch
+baton accept <task> [--squash] [--rebase-verify] # rebase + re-verify + merge the task branch
+baton gc [--dry-run] [--json]                 # self-heal crashed tasks, prune closed/orphan worktrees & ports
 baton scorecard                               # first-pass success and tokens, per worker and task type
 ```
 
@@ -116,6 +117,7 @@ implemented by Codex in its own worktree, verified by baton and reviewed before 
 | agy chain per task type (0.1.16): code writing on Claude Opus 5.5, review and research on Carbon, docs/mechanical/test on Hydrogen low; a tier whose buckets are under 25 % yields to the other group (Gemini vs 3p) | done; replaced 2026-12-12 |
 | agy chain (0.1.20): every task runs Gemini 4 Neon at `xhigh` until Gemini quota is spent, then Claude Opus 5.5 at its highest listed effort (`BALANCE = 0.0`) | done |
 | Bidirectional CLI-to-CLI delegation & `claude` worker (0.2.0): `baton run claude` (`claude -p --output-format stream-json --verbose --no-session-persistence`, `opus` at `xhigh`, edit worktree vs strictly read-only tools, `BATON_DEPTH < 2` anti-recursion guard, pre-flight Claude 5h/7d quota gate), `baton review [--by claude]` (auto-picks a reviewer on a different host), host-aware self-excluding `route`/`auto`/`statusline hint` (`--caller claude\|agy\|codex\|pi\|none`), and `agents/claude.md` relay | done |
+| Worktree env hot-mount & port isolation, native ACP driver, rebase-verify merge queue & GC (0.2.7): `.baton/worktree.toml`/`.json` symlinks/copy/setup/teardown + shared `CARGO_TARGET_DIR` + `$BATON_PORT`/`$BATON_URL` lock allocator; `baton run acp` / `--acp` / `--acp-cmd` JSON-RPC 2.0 stdio driver with `session/load` warm resume; `baton accept --rebase-verify` with per-repo merge lock & rollback; `baton gc [--dry-run] [--json]` crash self-healing & orphan worktree/port reclamation | done |
 | `baton setup` and release binaries for macOS and Linux (x86_64, arm64) | done; first tagged release pending |
 | Live token counts and quota for Codex while it works; quota and auth failures stop routing to that agent | done |
 

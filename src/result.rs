@@ -59,6 +59,10 @@ pub struct Meta {
     pub auto_fix: u32,
     #[serde(default)]
     pub closed: bool,
+    #[serde(default)]
+    pub acp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_cmd: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct Worker {

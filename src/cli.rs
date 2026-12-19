@@ -37,8 +37,13 @@ pub enum Cli {
     Accept {
         task: String,
         squash: bool,
+        rebase_verify: bool,
     },
     Drop(String),
+    Gc {
+        dry_run: bool,
+        json: bool,
+    },
     Usage {
         json: bool,
         refresh: bool,
@@ -70,6 +75,8 @@ pub struct Run {
     pub task_type: Option<String>,
     pub difficulty: Option<u8>,
     pub caller: Option<String>,
+    pub acp: bool,
+    pub acp_cmd: Option<String>,
 }
 
 pub struct Route {
@@ -223,6 +230,17 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             }
             Ok(Cli::Usage { json, refresh })
         }
+        "gc" => {
+            let (mut dry_run, mut json) = (false, false);
+            for flag in args {
+                match flag.as_str() {
+                    "--dry-run" => dry_run = true,
+                    "--json" => json = true,
+                    _ => return Err(Error::usage("usage: baton gc [--dry-run] [--json]")),
+                }
+            }
+            Ok(Cli::Gc { dry_run, json })
+        }
         "statusline" => {
             let mode = value(&mut args, "statusline")?;
             if !["line", "hint", "subagent"].contains(&mode.as_str()) || args.next().is_some() {
@@ -256,11 +274,11 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             // if !["codex", "agy", "copilot", "auto"].contains(&agent.as_str()) {
             //     return Err(Error::usage("worker must be codex, agy, copilot or auto"));
             // }
-            if !["codex", "agy", "claude", "opencode", "pi", "copilot", "auto"]
+            if !["codex", "agy", "claude", "opencode", "pi", "copilot", "acp", "auto"]
                 .contains(&agent.as_str())
             {
                 return Err(Error::usage(
-                    "worker must be pi, agy, claude, codex, copilot or auto",
+                    "worker must be pi, agy, claude, codex, copilot, acp or auto",
                 ));
             }
             if agent == "opencode"
@@ -275,6 +293,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             let (model, effort) = match agent.as_str() {
                 "copilot" => (crate::copilot::model(), Some("medium".into())),
                 "agy" => (String::new(), None), // no --model: start() applies agy's model policy (agy.rs)
+                "acp" => (String::new(), None), // default acp uses agy policy when no --acp-cmd is given
                 "claude" => (
                     crate::claude::MODEL.into(),
                     Some(crate::claude::EFFORT.into()),
@@ -292,6 +311,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                     Some(crate::codex::EFFORT.into()),
                 ),
             };
+            let acp = agent == "acp";
             let mut run = Run {
                 model,
                 agent,
@@ -308,6 +328,8 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                 task_type: None,
                 difficulty: None,
                 caller: None,
+                acp,
+                acp_cmd: None,
             };
             while let Some(flag) = args.next() {
                 match flag.as_str() {
@@ -336,6 +358,15 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                     "--no-worktree" => run.no_worktree = true,
                     "--json" => run.json = true,
                     "--detach" => run.detach = true,
+                    "--acp" => run.acp = true,
+                    "--acp-cmd" => {
+                        let cmd = value(&mut args, &flag)?;
+                        if cmd.trim().is_empty() {
+                            return Err(Error::usage("--acp-cmd must not be empty"));
+                        }
+                        run.acp = true;
+                        run.acp_cmd = Some(cmd);
+                    }
                     "--auto-fix" => {
                         run.auto_fix = value(&mut args, &flag)?.parse().map_err(|_| {
                             Error::usage("--auto-fix must be a non-negative integer")
@@ -366,7 +397,10 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
             }
             // if run.model.is_empty() || run.base.is_empty() || run.base.starts_with('-') {
             // if (run.model.is_empty() && run.agent != "agy")
-            if (run.model.is_empty() && run.agent != "agy" && run.agent != "codex")
+            if (run.model.is_empty()
+                && run.agent != "agy"
+                && run.agent != "codex"
+                && run.agent != "acp")
                 || run.base.is_empty()
                 || run.base.starts_with('-')
             {
@@ -513,12 +547,24 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                     Cli::Show { task, view }
                 }
                 "accept" => {
-                    let squash = match args.next().as_deref() {
-                        None => false,
-                        Some("--squash") => true,
-                        _ => return Err(Error::usage("invalid accept option")),
-                    };
-                    Cli::Accept { task, squash }
+                    let mut squash = false;
+                    let mut rebase_verify = false;
+                    while let Some(flag) = args.next() {
+                        match flag.as_str() {
+                            "--squash" => squash = true,
+                            "--rebase-verify" => rebase_verify = true,
+                            _ => {
+                                return Err(Error::usage(
+                                    "usage: baton accept <task> [--squash] [--rebase-verify]",
+                                ))
+                            }
+                        }
+                    }
+                    Cli::Accept {
+                        task,
+                        squash,
+                        rebase_verify,
+                    }
                 }
                 _ => Cli::Drop(task),
             };
@@ -613,5 +659,108 @@ mod tests {
             }
             _ => panic!("expected Sync"),
         }
+    }
+
+    #[test]
+    fn v027_acp_accept_and_gc_parsing() {
+        match args(&["run", "acp", "--brief", "b.md"]).unwrap() {
+            Cli::Run(r) => {
+                assert_eq!(r.agent, "acp");
+                assert!(r.acp);
+                assert_eq!(r.acp_cmd, None);
+                assert!(r.model.is_empty());
+            }
+            _ => panic!("expected Run"),
+        }
+
+        match args(&[
+            "run",
+            "agy",
+            "--acp",
+            "--model",
+            "gemini-4-hydrogen",
+            "--effort",
+            "low",
+            "--brief",
+            "b.md",
+        ])
+        .unwrap()
+        {
+            Cli::Run(r) => {
+                assert_eq!(r.agent, "agy");
+                assert!(r.acp);
+                assert_eq!(r.acp_cmd, None);
+                assert_eq!(r.model, "gemini-4-hydrogen");
+                assert_eq!(r.effort.as_deref(), Some("low"));
+            }
+            _ => panic!("expected Run"),
+        }
+
+        match args(&[
+            "run",
+            "acp",
+            "--acp-cmd",
+            "custom-acp --stdio",
+            "--brief",
+            "b.md",
+        ])
+        .unwrap()
+        {
+            Cli::Run(r) => {
+                assert_eq!(r.agent, "acp");
+                assert!(r.acp);
+                assert_eq!(r.acp_cmd.as_deref(), Some("custom-acp --stdio"));
+            }
+            _ => panic!("expected Run"),
+        }
+
+        assert!(args(&["run", "acp", "--acp-cmd", "   ", "--brief", "b.md"]).is_err());
+
+        for (argv, exp_squash, exp_rebase) in [
+            (vec!["accept", "t-1"], false, false),
+            (vec!["accept", "t-1", "--squash"], true, false),
+            (vec!["accept", "t-1", "--rebase-verify"], false, true),
+            (
+                vec!["accept", "t-1", "--squash", "--rebase-verify"],
+                true,
+                true,
+            ),
+            (
+                vec!["accept", "t-1", "--rebase-verify", "--squash"],
+                true,
+                true,
+            ),
+        ] {
+            match args(&argv).unwrap() {
+                Cli::Accept {
+                    task,
+                    squash,
+                    rebase_verify,
+                } => {
+                    assert_eq!(task, "t-1");
+                    assert_eq!(squash, exp_squash);
+                    assert_eq!(rebase_verify, exp_rebase);
+                }
+                _ => panic!("expected Accept"),
+            }
+        }
+        assert!(args(&["accept", "t-1", "--bogus"]).is_err());
+
+        for (argv, exp_dry, exp_json) in [
+            (vec!["gc"], false, false),
+            (vec!["gc", "--dry-run"], true, false),
+            (vec!["gc", "--json"], false, true),
+            (vec!["gc", "--dry-run", "--json"], true, true),
+            (vec!["gc", "--json", "--dry-run"], true, true),
+        ] {
+            match args(&argv).unwrap() {
+                Cli::Gc { dry_run, json } => {
+                    assert_eq!(dry_run, exp_dry);
+                    assert_eq!(json, exp_json);
+                }
+                _ => panic!("expected Gc"),
+            }
+        }
+        assert!(args(&["gc", "--bogus"]).is_err());
     }
 }

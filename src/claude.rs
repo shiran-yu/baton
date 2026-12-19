@@ -608,6 +608,8 @@ mod tests {
             rounds: 0,
             auto_fix: 1,
             closed: false,
+            acp: false,
+            acp_cmd: None,
         }
     }
 
