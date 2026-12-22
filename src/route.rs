@@ -315,7 +315,7 @@ pub fn agy_balanced(usage: &Usage, model: &str) -> bool {
 
 /// The user's worker order (2026-11-22): agy, then opencode (free DeepSeek), then Codex (free
 /// plan, no credit), then Copilot (premium requests).
-/// pi (step-5 on the research credit relay, any repo but qmri/FlowQmap since 2026-12-11) comes first since 2026-12-10 (user: use the grant
+/// pi (step-5 on the research credit relay, any repo pi::guard allows since 2026-12-11) comes first since 2026-12-10 (user: use the grant
 /// as much as possible, in edit and read mode, at every difficulty).
 pub fn priority(agent: &str) -> u8 {
     match agent {
@@ -365,6 +365,13 @@ pub fn priority_for(agent: &str, caller: Option<&str>) -> u8 {
 pub fn default_reviewer(worker: &str, caller: Option<&str>, usage: &Usage, d: u8) -> Res<String> {
     let lead = caller.unwrap_or("claude");
     let mut reviewers = vec!["agy", "claude", "codex"];
+    // A Codex known to fail (not installed, lost login, limit reached) is not even the fallback.
+    let codex = usage.source("codex");
+    let codex_fails = crate::codex::login_lost(codex)
+        || codex["error"] == crate::codex::MISSING
+        || codex["exhausted"] == true
+        || !codex["rate_limit_reached_type"].is_null();
+    reviewers.retain(|a| *a != "codex" || !codex_fails);
     reviewers.sort_by_key(|a| priority_for(a, caller));
     let eligible = |agent: &str| -> bool {
         if agent == "agy" {
@@ -1314,5 +1321,20 @@ mod tests {
         assert_eq!(default_reviewer("claude", Some("codex"), &u, 2).unwrap(), "agy");
         assert_eq!(default_reviewer("pi", Some("agy"), &u, 2).unwrap(), "claude");
         assert_eq!(default_reviewer("pi", Some("agy"), &u_cc_out, 2).unwrap(), "codex");
+
+        // A Codex that cannot run is not the last resort either; the caller's own CLI is.
+        let mut u_no_codex = full_usage(0.2, 0.2);
+        u_no_codex.0["codex"] = json!({"error": crate::codex::LOGIN});
+        assert_eq!(default_reviewer("agy", Some("claude"), &u_no_codex, 2).unwrap(), "claude");
+        assert_eq!(default_reviewer("claude", Some("agy"), &u_no_codex, 2).unwrap(), "agy");
+        for fails in [json!({"rate_limit_reached_type": "primary"}), json!({"error": crate::codex::MISSING})] {
+            u_no_codex.0["codex"] = fails;
+            assert_eq!(default_reviewer("claude", Some("agy"), &u_no_codex, 2).unwrap(), "agy");
+        }
+        // Limits that could not be read do not show that Codex cannot run.
+        for unread in [json!({"error": "codex quota read timed out"}), json!({"plan_type": "api key"})] {
+            u_no_codex.0["codex"] = unread;
+            assert_eq!(default_reviewer("claude", Some("agy"), &u_no_codex, 2).unwrap(), "codex");
+        }
     }
 }

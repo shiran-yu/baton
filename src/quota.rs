@@ -44,13 +44,19 @@ impl Usage {
             .get("sources")
             .or_else(|| self.0.get("agents"))
             .unwrap_or(&self.0);
-        if let Some(sources) = root.as_array() {
+        let source = if let Some(sources) = root.as_array() {
             sources
                 .iter()
                 .find(|s| s["agent"] == agent || s["source"] == agent)
                 .unwrap_or(&Value::Null)
         } else {
             &root[agent]
+        };
+        // Claude numbers of another account count as none.
+        if crate::usage::this_account(source["store"].as_str()) {
+            source
+        } else {
+            &Value::Null
         }
     }
 
@@ -69,6 +75,9 @@ impl Usage {
         }
         if source["error"] == crate::usage::COPILOT_ENDED {
             return Err(crate::usage::COPILOT_ENDED.into());
+        }
+        if crate::codex::login_lost(source) {
+            return Err(crate::codex::LOGIN.into());
         }
         if has_error(source) {
             return Err("usage source errored or rate limited".into());

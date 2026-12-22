@@ -2496,7 +2496,7 @@ fn replace_root_native(value: &mut Value, root: &str) {
     }
 }
 
-fn split_frontmatter<'a>(text: &'a str) -> (Vec<Vec<&'a str>>, &'a str) {
+fn split_frontmatter(text: &str) -> (Vec<Vec<&str>>, &str) {
     let lines: Vec<&str> = text.lines().collect();
     let end = if lines.first() == Some(&"---") {
         lines

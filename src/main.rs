@@ -1,5 +1,18 @@
 #![forbid(unsafe_code)]
 
+// Shadow std's print macros in every module below: those panic when the reader has gone (`| head`).
+macro_rules! print {
+    ($($arg:tt)*) => {
+        match std::io::Write::write_fmt(&mut std::io::stdout(), format_args!($($arg)*)) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("stdout: {e}"),
+            _ => {}
+        }
+    };
+}
+macro_rules! println {
+    ($($arg:tt)*) => { print!("{}\n", format_args!($($arg)*)) };
+}
+
 mod acp;
 mod agy;
 mod brief;
@@ -81,11 +94,11 @@ impl Lock {
             .open(&path)
             .map_err(|e| {
                 Error::usage(format!(
-                    "cannot lock task (another operation may be active): {e}"
+                    "cannot lock task (another operation may be active; after a crash or a kill, run 'baton gc'): {e}"
                 ))
             })?;
         use std::io::Write;
-        if let Err(e) = write!(file, "{}\n", std::process::id()) {
+        if let Err(e) = file.write_all(gc::lock_text(std::process::id()).as_bytes()) {
             drop(file);
             let _ = fs::remove_file(&path);
             return Err(e.into());
@@ -98,7 +111,7 @@ impl Lock {
             return Err(Error::usage("supervisor requires a prepared task lock"));
         }
         let lock = Self(path);
-        fs::write(&lock.0, format!("{}\n", std::process::id()))?;
+        fs::write(&lock.0, gc::lock_text(std::process::id()))?;
         Ok(lock)
     }
 }
@@ -367,8 +380,9 @@ fn routing(
 }
 
 /// Routing weighs remaining quota, so a `baton usage` cache older than 30 minutes, or one taken
-/// before a window reset, is refreshed first (free calls, a few seconds). Caches in other layouts
-/// are left alone, and `BATON_NO_USAGE_REFRESH` turns this off (tests).
+/// before a window reset, is refreshed first (free calls, a few seconds). A cache with a failed
+/// read, or without this Claude account, goes to usage::read, which rereads it after 5 minutes.
+/// Caches in other layouts are left alone, and `BATON_NO_USAGE_REFRESH` turns this off (tests).
 fn fresh_usage(home: &Path) {
     if std::env::var_os("BATON_NO_USAGE_REFRESH").is_some() {
         return;
@@ -382,7 +396,9 @@ fn fresh_usage(home: &Path) {
         .iter()
         .flat_map(|a| a.windows.iter())
         .any(|w| w.resets_at > 0 && w.resets_at <= now);
-    if reset || now.saturating_sub(snapshot.fetched_at) > 1800 {
+    let retry = snapshot.agents.iter().any(|a| a.error.is_some() || a.stale)
+        || !snapshot.agents.iter().any(|a| a.agent == "claude");
+    if reset || retry || now.saturating_sub(snapshot.fetched_at) > 1800 {
         let _ = usage::read(home, false);
     }
 }
@@ -476,7 +492,22 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
         ),
         Err(e) => return Err(e),
     };
-    // pi's data-safety guard (user 2026-12-10): competition repos only, never qmri/FlowQmap.
+    if run.mode == "edit" {
+        let known = git::run(&root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+        let exists = |path: &str| known.split('\0').any(|p| brief::glob(path, p));
+        let two_files =
+            |line: &str| line.contains(char::is_whitespace) && line.split_whitespace().all(exists);
+        if let Some(line) = brief
+            .files
+            .iter()
+            .find(|line| (brief::misread(line) || two_files(line)) && !exists(line))
+        {
+            return Err(Error::usage(format!(
+                "## Files takes one path or glob per line, without remarks. This line matches no file: {line} (write ? for a space or comma in a file name)"
+            )));
+        }
+    }
+    // pi's data-safety guard: never a path pi::guard refuses.
     if run.agent == "pi" {
         let cwd = std::env::current_dir()?;
         pi::guard(&[&root, &cwd]).map_err(Error::usage)?;
@@ -585,7 +616,7 @@ fn start(home: &Path, mut run: cli::Run) -> Res<i32> {
             .open(&_lock.0)
         {
             use std::io::Write;
-            let _ = write!(f, "{}\n", child.id());
+            let _ = f.write_all(gc::lock_text(child.id()).as_bytes());
         }
         std::mem::forget(_lock); // The supervisor now owns cleanup of active.lock.
         println!("{}", meta.task);
@@ -656,7 +687,10 @@ fn wait(dir: &Path, max: u64) -> Res<i32> {
     let start = Instant::now();
     loop {
         let status: status::Status = paths::read_json(&dir.join("status.json"))?;
-        if ["done", "failed"].contains(&status.phase.as_str()) && dir.join("exit.json").exists() {
+        // Checked before exit.json, which a run writes before it releases its lock.
+        let alive =
+            dir.join("active.lock").exists() && gc::task_process_alive(dir, &status.task);
+        if dir.join("exit.json").exists() {
             let code = paths::read_json(&dir.join("exit.json"))?;
             if dir.join("result.json").exists() {
                 println!(
@@ -667,6 +701,15 @@ fn wait(dir: &Path, max: u64) -> Res<i32> {
                 return Err(Error::new(code, "task setup failed; see task log"));
             }
             return Ok(code);
+        }
+        if !alive {
+            return Err(Error::new(
+                1,
+                format!(
+                    "task {0} was interrupted: its baton process is gone, but its worker may still run. Run 'baton gc', then 'baton fix {0}' or 'baton drop {0}'",
+                    status.task
+                ),
+            ));
         }
         if start.elapsed() >= Duration::from_secs(max) {
             println!("{}", status.line());
@@ -780,6 +823,8 @@ fn execute(
             || !["done", "partial"].contains(&worker.status.as_str())
             || meta.agent == "copilot"
             || meta.mode == "read"
+            // Without a worktree these can be the user's own files: never ask to revert them.
+            || (meta.branch.is_empty() && !verification.out_of_scope.is_empty())
             || fixes >= meta.auto_fix
         {
             break (outcome, worker, verification);
@@ -811,7 +856,7 @@ fn execute(
         }
     }
     if !meta.branch.is_empty() {
-        if let Err(e) = worktree_env::strip_injected_symlinks(dir, Path::new(&meta.worktree))
+        if let Err(e) = worktree_env::strip_injected_symlinks(dir, Path::new(&meta.worktree), None)
             .and_then(|()| commit_task(meta, brief))
         {
             worker.status = "failed".into();
@@ -823,7 +868,12 @@ fn execute(
         worker = worker::failed(codex::one_line(&outcome.error));
         // Copilot refuses at a reserve floor before making a request. Keep its numeric
         // balance usable for routing and a subsequent explicit floor override.
-        if meta.agent != "copilot" {
+        // A limit on one Claude model leaves the others usable, but routing always starts MODEL.
+        if meta.agent != "copilot"
+            && !(meta.agent == "claude"
+                && claude::one_model_limit(&worker.notes, &meta.model)
+                && !meta.model.to_lowercase().contains(claude::MODEL))
+        {
             usage::mark_exhausted(home, &meta.agent, &worker.notes)?;
         }
     }
@@ -956,6 +1006,12 @@ fn review(home: &Path, task: &str, by: Option<String>, caller: Option<String>) -
     let by = match by {
         Some(reviewer) => reviewer,
         None => {
+            // Without any quota read nothing shows that Codex is not installed.
+            if !home.join("usage.json").exists()
+                && std::env::var_os("BATON_NO_USAGE_REFRESH").is_none()
+            {
+                let _ = usage::read(home, false);
+            }
             fresh_usage(home);
             let resolved = route::resolve_caller(caller.as_deref());
             let usage = quota::Usage::cached(home);
@@ -968,6 +1024,8 @@ fn review(home: &Path, task: &str, by: Option<String>, caller: Option<String>) -
         }
     };
     let cwd = Path::new(&meta.worktree);
+    // As in accept: a killed operation leaves baton's own links here.
+    worktree_env::strip_injected_symlinks(&source, cwd, Some(Path::new(&meta.repo_root)))?;
     if !git::run(cwd, &["status", "--porcelain"])?.trim().is_empty() {
         return Err(Error::usage("commit or fix task changes before reviewing"));
     }
@@ -1041,30 +1099,60 @@ fn manage(home: &Path, task: &str, accept: Option<(bool, bool)>) -> Res<i32> {
     if let Some((squash, rebase_verify)) = accept {
         let brief = Brief::parse(fs::read_to_string(dir.join("brief.md"))?)?;
         let subject = brief.subject(task);
-        if !git::run(Path::new(&meta.worktree), &["status", "--porcelain"])?
-            .trim()
-            .is_empty()
+        // The branch is what gets merged; commits on a detached HEAD would be lost.
+        if git::run(Path::new(&meta.worktree), &["branch", "--show-current"])?.trim() != meta.branch
+        {
+            return Err(Error::usage(format!(
+                "task worktree is not on its branch '{}'; finish or abort any rebase there and check the branch out before accepting",
+                meta.branch
+            )));
+        }
+        // A killed operation or a failed setup hook leaves baton's links here. Committed and merged,
+        // such a link would replace the real folder in the base checkout.
+        worktree_env::strip_injected_symlinks(&dir, Path::new(&meta.worktree), Some(&root))?;
+        if !git::run(
+            Path::new(&meta.worktree),
+            &["status", "--porcelain", "--untracked-files=normal"],
+        )?
+        .trim()
+        .is_empty()
         {
             return Err(Error::usage(
                 "task worktree has uncommitted changes; commit or fix them before accepting",
             ));
         }
-        let current = git::run(&root, &["branch", "--show-current"])?;
-        if meta.base_branch.is_empty() || current.trim() != meta.base_branch {
-            return Err(Error::usage(format!(
-                "check out the base branch '{}' in {} before accepting",
-                meta.base_branch,
-                root.display()
-            )));
-        }
-        if !git::run(&root, &["status", "--porcelain"])?
-            .trim()
-            .is_empty()
-        {
-            return Err(Error::usage("base checkout must be clean before accepting"));
-        }
+        let base_ready = |meta: &Meta| -> Res<()> {
+            let current = git::run(&root, &["branch", "--show-current"])?;
+            if meta.base_branch.is_empty() || current.trim() != meta.base_branch {
+                return Err(Error::usage(format!(
+                    "check out the base branch '{}' in {} before accepting",
+                    meta.base_branch,
+                    root.display()
+                )));
+            }
+            if !git::run(&root, &["status", "--porcelain"])?
+                .trim()
+                .is_empty()
+            {
+                return Err(Error::usage("base checkout must be clean before accepting"));
+            }
+            // A merge resolved to this side looks clean, but a failed accept would discard it.
+            if ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+                .iter()
+                .any(|head| git::run(&root, &["rev-parse", "-q", "--verify", head]).is_ok())
+            {
+                return Err(Error::usage(
+                    "finish the merge, cherry-pick or revert in the base checkout before accepting",
+                ));
+            }
+            Ok(())
+        };
+        base_ready(&meta)?;
         if rebase_verify {
             let backup = gc::rebase_task_onto_base(&mut meta)?;
+            // Written now, so that a kill during the checks leaves the base that the branch has.
+            paths::write_json(&dir.join("meta.json"), &meta)?;
+            let checked = git::run(Path::new(&meta.worktree), &["rev-parse", "HEAD"])?;
             let status_path = dir.join("status.json");
             let prev_status = fs::read(&status_path).ok();
             let verify_outcome = (|| -> Res<verify::Verification> {
@@ -1076,12 +1164,18 @@ fn manage(home: &Path, task: &str, accept: Option<(bool, bool)>) -> Res<i32> {
                 let _ = fs::write(&status_path, bytes);
             }
             let strip_outcome =
-                worktree_env::strip_injected_symlinks(&dir, Path::new(&meta.worktree));
+                worktree_env::strip_injected_symlinks(&dir, Path::new(&meta.worktree), None);
             let verification = match (verify_outcome, strip_outcome) {
                 (Ok(v), Ok(())) => v,
                 (Err(e), _) | (Ok(_), Err(e)) => {
-                    let _ = gc::rollback_rebase(&mut meta, &backup);
-                    let _ = paths::write_json(&dir.join("meta.json"), &meta);
+                    if let Err(rollback) = gc::rollback_rebase(&mut meta, &backup)
+                        .and_then(|()| paths::write_json(&dir.join("meta.json"), &meta))
+                    {
+                        eprintln!(
+                            "baton: the rebase was not rolled back in {}: {rollback}",
+                            meta.worktree
+                        );
+                    }
                     return Err(e);
                 }
             };
@@ -1108,11 +1202,42 @@ fn manage(home: &Path, task: &str, accept: Option<(bool, bool)>) -> Res<i32> {
                 }
                 return Ok(3);
             }
-            paths::write_json(&dir.join("meta.json"), &meta)?;
+            // The checks above can take minutes, enough for new work in the base checkout.
+            base_ready(&meta)?;
+            if git::run(&root, &["rev-parse", "HEAD"])?.trim() != meta.base_commit {
+                return Err(Error::new(
+                    3,
+                    "the base branch moved during the checks; nothing was merged, run accept again",
+                ));
+            }
+            let branch = format!("refs/heads/{}", meta.branch);
+            if git::run(&root, &["rev-parse", "--verify", &branch])? != checked {
+                return Err(Error::new(
+                    3,
+                    "the task branch moved during the checks; nothing was merged, run accept again",
+                ));
+            }
         }
-        if squash {
-            git::run(&root, &["merge", "--squash", &meta.branch])?;
-            git::commit(&root, &subject)?;
+        // git merge replaces ignored files and folders of the checkout without asking.
+        let range = format!("HEAD...{}", meta.branch);
+        let added = git::run(
+            &root,
+            &["diff", "--name-only", "--diff-filter=A", "--no-renames", "-z", &range],
+        )?;
+        if let Some(path) = added.split('\0').find(|path| {
+            // icase: a rename that changes only the case finds its own old file on macOS.
+            let tracked = format!(":(icase,literal){path}");
+            !path.is_empty()
+                && fs::symlink_metadata(root.join(path)).is_ok()
+                && git::run(&root, &["ls-files", "--error-unmatch", "--", &tracked]).is_err()
+        }) {
+            return Err(Error::usage(format!(
+                "the task adds '{path}', but the base checkout has an untracked file or folder there, which the merge would delete; move it away, or take '{path}' out of the task branch"
+            )));
+        }
+        let merged = if squash {
+            git::run(&root, &["merge", "--squash", &meta.branch])
+                .and_then(|_| git::commit_staged(&root, &subject))
         } else {
             git::run(
                 &root,
@@ -1131,7 +1256,47 @@ fn manage(home: &Path, task: &str, accept: Option<(bool, bool)>) -> Res<i32> {
                     &subject,
                     &meta.branch,
                 ],
-            )?;
+            )
+            .map(|_| ())
+        };
+        if let Err(e) = merged {
+            // The checkout was clean, so this undoes only the merge. `git merge --abort` cannot
+            // undo --squash.
+            let base = match git::run(&root, &["reset", "--merge"]) {
+                Ok(_) => "base checkout restored".to_string(),
+                Err(reset) => format!("base checkout not restored: {reset}"),
+            };
+            return Err(Error::new(3, format!("merge failed ({base}): {e}")));
+        }
+        // --rebase-verify has just checked the task again.
+        if !rebase_verify {
+            if let Ok(result) = paths::read_json::<result::Result>(&dir.join("result.json")) {
+                if !result.verified {
+                    let failed: Vec<_> = result
+                        .acceptance
+                        .iter()
+                        .filter(|a| !a.passed)
+                        .map(|a| a.command.as_str())
+                        .collect();
+                    eprintln!(
+                        "baton: merged {task} although its verification failed (status: {}; failed acceptance: [{}]; out of scope: [{}])",
+                        result.status,
+                        failed.join("; "),
+                        result.out_of_scope.join(", ")
+                    );
+                }
+            }
+        }
+        let left = worktree_env::unmerged_files(&dir, &root, Path::new(&meta.worktree))?;
+        if !left.is_empty() {
+            println!("accepted {task}");
+            eprintln!(
+                "baton: kept the worktree {}: these files were not merged: {}. Copy what you need, then remove it with 'baton drop {task}'",
+                meta.worktree,
+                left.join(", ")
+            );
+            // The task stays open, because gc removes the worktrees of closed tasks.
+            return Ok(0);
         }
     }
     worktree_env::teardown(home, &dir, &root, Path::new(&meta.worktree), task);

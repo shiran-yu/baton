@@ -50,7 +50,7 @@ report='{"status":"done","notes":"updated file","questions":[]}'
 if [ -n "$out" ]; then
   printf '%s' "$report" > "$out"
 else
-  printf '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"done\",\"notes\":\"fixed file\",\"questions\":[]}"}}\n'
+  printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"done\",\"notes\":\"fixed file\",\"questions\":[]}"}}'
 fi
 "#;
         fs::write(&codex, fake_codex_script).unwrap();
@@ -78,7 +78,11 @@ fi
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_baton"));
+        self.command_as(env!("CARGO_BIN_EXE_baton"))
+    }
+
+    fn command_as(&self, program: &str) -> Command {
+        let mut cmd = Command::new(program);
         for var in [
             "CLAUDECODE",
             "CLAUDE_CODE_ENTRYPOINT",
@@ -101,6 +105,12 @@ fi
             "BATON_WORKER",
             "BATON_DEPTH",
             "BATON_ACP_CMD",
+            "CLAUDE_CONFIG_DIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_RUNTIME_DIR",
+            "XDG_STATE_HOME",
         ] {
             cmd.env_remove(var);
         }
@@ -132,6 +142,22 @@ fi
         )
         .unwrap();
         path
+    }
+
+    /// Replaces the fake worker's first step, which must read stdin.
+    fn worker(&self, step: &str) {
+        let script = fs::read_to_string(&self.codex).unwrap();
+        fs::write(&self.codex, script.replace("cat >/dev/null", step)).unwrap();
+    }
+
+    fn run(&self, id: &str, files: &str, acceptance: &str, extra: &[&str]) -> Output {
+        self.command()
+            .args(["run", "codex", "--task", id, "--brief"])
+            .arg(self.brief(id, files, acceptance))
+            .arg("--json")
+            .args(extra)
+            .output()
+            .unwrap()
     }
 
     fn task(&self, id: &str) -> PathBuf {
@@ -647,4 +673,680 @@ for line in sys.stdin:
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains("Add one more line."));
     assert!(!prompts[1].contains("Current diff:"));
+}
+
+#[test]
+fn no_worktree_run_never_asks_the_worker_to_revert_earlier_changes() {
+    let f = V027Fixture::new("no-worktree");
+    // A worker that does what the fix prompt says.
+    f.worker(r#"case "$(cat)" in *"revert these changes"*) rm -f notes.md ;; esac"#);
+    fs::write(f.repo.join("notes.md"), "my notes\n").unwrap();
+    let out = f.run("dirty", "- `src/**`", "true", &["--no-worktree"]);
+    assert_code(&out, 3);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("notes.md")).unwrap(),
+        "my notes\n"
+    );
+    assert!(!f.task("dirty").join("fix-1.md").exists());
+
+    // A failed acceptance command still gets its fix round when no other file is dirty.
+    fs::remove_file(f.repo.join("notes.md")).unwrap();
+    let out = f.run(
+        "clean",
+        "- `src/**`",
+        "test \"$(grep -c clean src/clean.txt)\" = 2",
+        &["--no-worktree"],
+    );
+    assert_code(&out, 0);
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["rounds"], 1);
+}
+
+#[test]
+fn accept_conflict_restores_the_base_checkout_and_names_the_file() {
+    let f = V027Fixture::new("conflict");
+    f.worker("cat >/dev/null; printf '%s\\n' \"$BATON_TASK\" > src/base.txt");
+    for id in ["first", "second"] {
+        assert_code(&f.run(id, "- `src/**`", "true", &[]), 0);
+    }
+    assert_code(&f.call(&["accept", "first"]), 0);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    for args in [
+        &["accept", "second"][..],
+        &["accept", "second", "--squash"][..],
+    ] {
+        let out = f.call(args);
+        assert_code(&out, 3);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains("Merge conflict in src/base.txt"), "{stderr}");
+        assert_eq!(f.git(&["status", "--porcelain"]), "");
+        assert!(!f.repo.join(".git/MERGE_HEAD").exists());
+        assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+        assert!(f.home.join("wt/second").exists());
+    }
+}
+
+#[test]
+fn accept_keeps_edits_made_in_the_base_checkout_during_rebase_verify() {
+    let f = V027Fixture::new("late-edit");
+    f.worker("cat >/dev/null; printf '%s\\n' \"$BATON_TASK\" > src/$BATON_TASK-only.txt");
+    // The second run of this command, inside accept, stands for a user who stages an edit meanwhile.
+    let acceptance = "if [ -e \"$BATON_REPO_ROOT/.git/verified-once\" ]; then \
+         echo mine > \"$BATON_REPO_ROOT/src/base.txt\"; git -C \"$BATON_REPO_ROOT\" add src/base.txt; \
+         else touch \"$BATON_REPO_ROOT/.git/verified-once\"; fi";
+    assert_code(&f.run("late", "- `src/**`", acceptance, &[]), 0);
+    let out = f.call(&["accept", "late", "--rebase-verify"]);
+    assert_code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must be clean"));
+    assert_eq!(
+        fs::read_to_string(f.repo.join("src/base.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(f.git(&["status", "--porcelain"]), "M  src/base.txt");
+}
+
+#[test]
+fn wait_reports_a_killed_run_and_a_reused_pid() {
+    let f = V027Fixture::new("killed");
+    let worker_pid = f.dir.join("worker.pid");
+    f.worker(&format!(
+        "cat >/dev/null; echo $$ > '{}'; exec sleep 60",
+        worker_pid.display()
+    ));
+    let mut run = f
+        .command()
+        .args(["run", "codex", "--task", "killed", "--brief"])
+        .arg(f.brief("killed", "- `src/**`", "true"))
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if fs::read_to_string(&worker_pid).is_ok_and(|s| s.ends_with('\n')) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_code(&f.call(&["wait", "killed", "--max", "0"]), 7);
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let pid = fs::read_to_string(&worker_pid).unwrap();
+    Command::new("/bin/kill").arg(pid.trim()).status().unwrap();
+
+    let out = f.call(&["wait", "killed", "--max", "1"]);
+    assert_code(&out, 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("baton gc"));
+
+    // A lock from another PID namespace, as in a sandbox: only the age of the task's files counts.
+    let lock = f.task("killed").join("active.lock");
+    let owner = fs::read_to_string(&lock).unwrap();
+    assert_eq!(owner.lines().count(), 2, "{owner}");
+    fs::write(&lock, format!("{}\nelsewhere pid:[1]\n", pid.trim())).unwrap();
+    assert_code(&f.call(&["wait", "killed", "--max", "0"]), 7);
+    let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for name in ["active.lock", "status.json"] {
+        let file = fs::OpenOptions::new().append(true).open(f.task("killed").join(name)).unwrap();
+        file.set_modified(hour_ago).unwrap();
+    }
+    assert_code(&f.call(&["wait", "killed", "--max", "0"]), 1);
+
+    // A crash can leave the lock empty. The shell that runs wait is not the task.
+    fs::write(&lock, "").unwrap();
+    let shell = format!("{} wait killed --max 1; exit $?", env!("CARGO_BIN_EXE_baton"));
+    assert_code(&f.command_as("sh").args(["-c", &shell]).output().unwrap(), 1);
+    // Nor is a shell that runs gc and then the next step.
+    let shell = format!("{} gc --dry-run --json; : killed", env!("CARGO_BIN_EXE_baton"));
+    let gc = f.command_as("sh").args(["-c", &shell]).output().unwrap();
+    let report: Value = serde_json::from_slice(&gc.stdout).unwrap();
+    assert_eq!(report["interrupted_tasks"], json!(["killed"]));
+
+    // After a reboot another program can have the recorded pid.
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    fs::write(
+        f.task("killed").join("active.lock"),
+        format!("{}\n", other.id()),
+    )
+    .unwrap();
+    let out = f.call(&["wait", "killed", "--max", "1"]);
+    let gc = f.call(&["gc", "--json"]);
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_code(&out, 1);
+    assert_code(&gc, 0);
+    let report: Value = serde_json::from_slice(&gc.stdout).unwrap();
+    assert_eq!(report["interrupted_tasks"], json!(["killed"]));
+
+    // gc writes a result, so wait prints it like any other.
+    let out = f.call(&["wait", "killed", "--max", "1"]);
+    assert_code(&out, 1);
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_code(&f.call(&["drop", "killed"]), 0);
+}
+
+#[test]
+fn accept_keeps_a_worktree_that_holds_ignored_results() {
+    let f = V027Fixture::new("ignored");
+    fs::write(
+        f.repo.join(".gitignore"),
+        "outputs/\ntarget/\n__pycache__/\n*.log\n.env.local\nconf/\n",
+    )
+    .unwrap();
+    fs::create_dir_all(f.repo.join(".baton")).unwrap();
+    fs::write(
+        f.repo.join(".baton/worktree.toml"),
+        "copy_files = [\".env.local\", \"conf/local.env\"]\n",
+    )
+    .unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-m", "ignore"]);
+    f.git(&["config", "status.showUntrackedFiles", "no"]);
+    fs::write(f.repo.join(".env.local"), "MODE=test\n").unwrap();
+    fs::create_dir(f.repo.join("conf")).unwrap();
+    fs::write(f.repo.join("conf/local.env"), "MODE=test\n").unwrap();
+    let build = "cat >/dev/null; mkdir -p target src/__pycache__; touch target/a src/__pycache__/b.pyc";
+    f.worker(&format!(
+        "{build}; if [ \"$BATON_TASK\" = results ]; then mkdir -p outputs; echo 1 > outputs/m.csv; echo 2 > src/run.log; echo 3 > conf/found.env; fi"
+    ));
+    for id in ["build-only", "results"] {
+        assert_code(&f.run(id, "- `src/**`", "true", &[]), 0);
+    }
+
+    // Build output and copied files do not keep the worktree.
+    let out = f.call(&["accept", "build-only"]);
+    assert_code(&out, 0);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert!(!f.home.join("wt/build-only").exists());
+
+    let wt = f.home.join("wt/results");
+    let out = f.call(&["accept", "results"]);
+    assert_code(&out, 0);
+    assert!(f.repo.join("src/results.txt").is_file());
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("conf/, outputs/, src/run.log"), "{stderr}");
+    assert!(stderr.contains("baton drop results"), "{stderr}");
+    for other in ["target", "__pycache__", ".env.local"] {
+        assert!(!stderr.contains(other), "{stderr}");
+    }
+    assert_code(&f.call(&["gc"]), 0);
+    assert_eq!(
+        fs::read_to_string(wt.join("outputs/m.csv")).unwrap(),
+        "1\n"
+    );
+
+    assert_code(&f.call(&["drop", "results"]), 0);
+    assert!(!wt.exists());
+    assert!(f.repo.join("src/results.txt").is_file());
+}
+
+#[test]
+fn accept_never_deletes_files_it_did_not_merge() {
+    let f = V027Fixture::new("unmerged");
+    // These checks change files, but only when accept repeats them on top of the first task.
+    let writes = "if [ -f src/first.txt ]; then echo 2 > src/base.txt; echo new > src/report.txt; fi";
+    for (id, check) in [("first", "true"), ("second", writes)] {
+        assert_code(&f.run(id, "- `src/**`", check, &[]), 0);
+    }
+    assert_code(&f.call(&["accept", "first"]), 0);
+    let out = f.call(&["accept", "second", "--rebase-verify"]);
+    assert_code(&out, 0);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("src/base.txt, src/report.txt"), "{stderr}");
+    let report = f.home.join("wt/second/src/report.txt");
+    assert_eq!(fs::read_to_string(report).unwrap(), "new\n");
+
+    // Git can be told not to list untracked files.
+    f.git(&["config", "status.showUntrackedFiles", "no"]);
+    assert_code(&f.run("third", "- `src/**`", "true", &[]), 0);
+    let by_hand = f.home.join("wt/third/src/by_hand.txt");
+    fs::write(&by_hand, "mine\n").unwrap();
+    let out = f.call(&["accept", "third"]);
+    assert_code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("uncommitted changes"));
+    assert!(by_hand.exists());
+}
+
+#[test]
+fn accept_leaves_an_unfinished_merge_in_the_base_checkout_alone() {
+    let f = V027Fixture::new("unfinished");
+    assert_code(&f.run("task", "- `src/**`", "true", &[]), 0);
+    f.git(&["checkout", "-q", "-b", "other"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    f.git(&["checkout", "-q", "main"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "ours"]);
+    // Resolved to this side: git status lists nothing, but the merge is not committed yet.
+    f.git(&["merge", "-q", "-s", "ours", "--no-commit", "other"]);
+    assert_eq!(f.git(&["status", "--porcelain"]), "");
+    for args in [
+        &["accept", "task"][..],
+        &["accept", "task", "--squash"][..],
+        &["accept", "task", "--rebase-verify"][..],
+    ] {
+        let out = f.call(args);
+        assert_code(&out, 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("finish the merge"));
+        assert!(f.repo.join(".git/MERGE_HEAD").exists());
+    }
+    f.git(&["commit", "-q", "-m", "merge other"]);
+    assert_code(&f.call(&["accept", "task"]), 0);
+}
+
+#[test]
+fn squash_accept_never_takes_the_users_untracked_files() {
+    let f = V027Fixture::new("squash-untracked");
+    for id in ["first", "second"] {
+        assert_code(&f.run(id, "- `src/**`", "true", &[]), 0);
+    }
+    f.git(&["config", "status.showUntrackedFiles", "no"]);
+    fs::write(f.repo.join("notes.md"), "mine\n").unwrap();
+    assert_code(&f.call(&["accept", "first", "--squash"]), 0);
+    assert_eq!(
+        f.git(&["show", "--name-only", "--format=", "HEAD"]),
+        "src/first.txt"
+    );
+    // A stale lock makes the commit fail, and accept then undoes the merge.
+    fs::write(f.repo.join(".git/refs/heads/main.lock"), "").unwrap();
+    assert_code(&f.call(&["accept", "second", "--squash"]), 3);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("notes.md")).unwrap(),
+        "mine\n"
+    );
+}
+
+#[test]
+fn rebase_verify_refuses_a_base_that_moved_during_the_checks() {
+    let f = V027Fixture::new("moved");
+    // The second run of this command, inside accept, stands for a user who commits meanwhile.
+    let acceptance = "if [ -e \"$BATON_REPO_ROOT/.git/verified-once\" ]; then \
+         git -C \"$BATON_REPO_ROOT\" commit -q --allow-empty -m mine; \
+         else touch \"$BATON_REPO_ROOT/.git/verified-once\"; fi";
+    assert_code(&f.run("task", "- `src/**`", acceptance, &[]), 0);
+    let out = f.call(&["accept", "task", "--rebase-verify"]);
+    assert_code(&out, 3);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("moved during the checks"));
+    assert_eq!(f.git(&["log", "-1", "--format=%s"]), "mine");
+    assert_code(&f.call(&["accept", "task"]), 0);
+}
+
+#[test]
+fn rebase_verify_refuses_a_task_branch_that_moved_during_the_checks() {
+    let f = V027Fixture::new("task-moved");
+    // The second run of this command, inside accept, stands for a lead who commits to the task.
+    let acceptance = "if [ -e \"$BATON_REPO_ROOT/.git/verified-once\" ]; then \
+         git commit -q --allow-empty -m unchecked; \
+         else touch \"$BATON_REPO_ROOT/.git/verified-once\"; fi";
+    assert_code(&f.run("task", "- `src/**`", acceptance, &[]), 0);
+    let out = f.call(&["accept", "task", "--rebase-verify"]);
+    assert_code(&out, 3);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("task branch moved"));
+    assert_eq!(f.git(&["log", "-1", "--format=%s"]), "initial");
+    assert_code(&f.call(&["accept", "task"]), 0);
+}
+
+#[test]
+fn accept_refuses_a_worktree_that_is_not_on_the_task_branch() {
+    let f = V027Fixture::new("detached");
+    f.worker("cat >/dev/null; git checkout -q --detach");
+    assert_code(&f.run("task", "- `src/**`", "true", &[]), 1);
+    let wt = f.home.join("wt/task");
+    git_in(&wt, &["add", "-A"]);
+    git_in(&wt, &["commit", "-q", "-m", "work"]);
+    for args in [&["accept", "task"][..], &["accept", "task", "--rebase-verify"][..]] {
+        let out = f.call(args);
+        assert_code(&out, 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not on its branch 'baton/task'"));
+    }
+    git_in(&wt, &["checkout", "-q", "-B", "baton/task"]);
+    assert_code(&f.call(&["accept", "task", "--rebase-verify"]), 0);
+    assert!(f.repo.join("src/task.txt").is_file());
+}
+
+#[test]
+fn rebase_verify_leaves_removed_base_commits_behind() {
+    let f = V027Fixture::new("amended");
+    let commit = |file: &str| {
+        fs::write(f.repo.join(file), "x\n").unwrap();
+        f.git(&["add", file]);
+        f.git(&["commit", "-q", "-m", file]);
+    };
+    commit("src/oops.txt");
+    assert_code(&f.run("task", "- `src/**`", "true", &[]), 0);
+    // This task starts from a commit that main never had.
+    f.git(&["checkout", "-q", "-b", "other"]);
+    commit("src/other.txt");
+    let other = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["checkout", "-q", "main"]);
+    assert_code(&f.run("on-other", "- `src/**`", "true", &["--base", &other]), 0);
+
+    f.git(&["rm", "-q", "src/oops.txt"]);
+    f.git(&["commit", "-q", "--amend", "--allow-empty", "-m", "without oops"]);
+    for id in ["task", "on-other"] {
+        assert_code(&f.call(&["accept", id, "--rebase-verify"]), 0);
+        assert!(f.repo.join(format!("src/{id}.txt")).is_file());
+        assert!(!f.repo.join("src/oops.txt").exists());
+    }
+    // The commit from the other branch is still merged with its task.
+    assert!(f.repo.join("src/other.txt").is_file());
+}
+
+#[test]
+fn accept_and_review_take_batons_own_links_out_of_the_worktree() {
+    let f = V027Fixture::new("own-links");
+    fs::write(f.repo.join(".gitignore"), "data/\n").unwrap();
+    fs::create_dir(f.repo.join(".baton")).unwrap();
+    fs::write(
+        f.repo.join(".baton/worktree.toml"),
+        "symlinks = [\"data\"]\nsetup = [\"exit 1\"]\n",
+    )
+    .unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-q", "-m", "config"]);
+    let scan = f.repo.join("data/scan.csv");
+    fs::create_dir(f.repo.join("data")).unwrap();
+    fs::write(&scan, "only copy\n").unwrap();
+    // The failed setup hook leaves the link, which the pattern `data/` does not ignore.
+    for id in ["reviewed", "committed"] {
+        assert_code(&f.run(id, "- `src/**`", "true", &[]), 1);
+        assert_eq!(git_in(&f.home.join("wt").join(id), &["status", "--porcelain"]), "?? data");
+    }
+    let wt = f.home.join("wt/committed");
+    git_in(&wt, &["add", "-A"]);
+    git_in(&wt, &["commit", "-q", "-m", "the link too"]);
+    let out = f.call(&["accept", "committed"]);
+    assert_code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("uncommitted changes"));
+    assert_eq!(fs::read_to_string(&scan).unwrap(), "only copy\n");
+    // Committing what is left takes the link out again.
+    git_in(&wt, &["commit", "-q", "-a", "-m", "no link"]);
+    assert_code(&f.call(&["accept", "committed"]), 0);
+    assert_eq!(fs::read_to_string(&scan).unwrap(), "only copy\n");
+
+    assert_code(&f.call(&["review", "reviewed", "--by", "codex"]), 0);
+}
+
+/// Returns the copy of `conf/local.env` that a failed setup hook left in the worktree of `task`.
+fn leftover_copy(f: &V027Fixture) -> PathBuf {
+    fs::create_dir(f.repo.join(".baton")).unwrap();
+    fs::write(
+        f.repo.join(".baton/worktree.toml"),
+        "copy_files = [\"conf/local.env\"]\nsetup = [\"exit 1\"]\n",
+    )
+    .unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-q", "-m", "config"]);
+    // This .gitignore is not in the worktree, so git ignores the file only in the base checkout.
+    fs::create_dir(f.repo.join("conf")).unwrap();
+    fs::write(f.repo.join("conf/.gitignore"), "*\n").unwrap();
+    fs::write(f.repo.join("conf/local.env"), "MODE=test\n").unwrap();
+    assert_code(&f.run("task", "- `src/**`", "true", &[]), 1);
+    let wt = f.home.join("wt/task");
+    assert_eq!(git_in(&wt, &["status", "--porcelain"]), "?? conf/");
+    wt.join("conf/local.env")
+}
+
+#[test]
+fn accept_and_review_keep_a_copied_file_that_was_edited_by_hand() {
+    let f = V027Fixture::new("edited-copy");
+    let copy = leftover_copy(&f);
+    fs::write(&copy, "MODE=mine\n").unwrap();
+    for (args, refusal) in [
+        (&["review", "task", "--by", "codex"][..], "before reviewing"),
+        (&["accept", "task"][..], "uncommitted changes"),
+    ] {
+        let out = f.call(args);
+        assert_code(&out, 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains(refusal));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "MODE=mine\n");
+    }
+}
+
+#[test]
+fn accept_and_review_remove_an_unchanged_copied_file() {
+    let f = V027Fixture::new("unchanged-copy");
+    let copy = leftover_copy(&f);
+    let wt = f.home.join("wt/task");
+    fs::write(wt.join("src/task.txt"), "work\n").unwrap();
+    git_in(&wt, &["add", "src"]);
+    git_in(&wt, &["commit", "-q", "-m", "work"]);
+    assert_code(&f.call(&["review", "task", "--by", "codex"]), 0);
+    assert!(!copy.exists());
+    // The fake reviewer writes a file too.
+    git_in(&wt, &["clean", "-fdq", "src"]);
+
+    fs::copy(f.repo.join("conf/local.env"), &copy).unwrap();
+    assert_code(&f.call(&["accept", "task"]), 0);
+    assert!(f.repo.join("src/task.txt").is_file());
+    assert_eq!(git_in(&f.repo, &["ls-files", "conf"]), "");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn review_without_codex_picks_the_caller() {
+    let f = V027Fixture::new("no-codex");
+    assert_code(&f.run("task", "- `src/**`", "true", &[]), 0);
+    // As if Claude had done the task.
+    let path = f.task("task").join("meta.json");
+    let mut meta = f.read_json(&path);
+    meta["agent"] = json!("claude");
+    fs::write(&path, meta.to_string()).unwrap();
+    // No agent is installed: only git and sh can be found.
+    let bin = f.dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let dirs: Vec<_> = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect();
+    for tool in ["git", "sh"] {
+        let found = dirs.iter().map(|dir| dir.join(tool)).find(|p| p.is_file()).unwrap();
+        std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+    }
+    let out = f
+        .command()
+        .args(["review", "task", "--caller", "agy"])
+        .env("PATH", &bin)
+        .env_remove("BATON_CODEX")
+        .env_remove("BATON_NO_USAGE_REFRESH")
+        .output()
+        .unwrap();
+    // The caller agy is missing too, so the review itself fails.
+    assert_code(&out, 1);
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    let result: Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+    assert_eq!(result["agent"], "agy", "{line}");
+}
+
+#[test]
+fn accept_never_replaces_untracked_files_of_the_base_checkout() {
+    let f = V027Fixture::new("base-ignored");
+    // The worker makes its own link to a folder of the base checkout.
+    f.worker("cat >/dev/null; mkdir -p src; ln -s \"$BATON_REPO_ROOT/raw\" raw; echo theirs > src/out.csv");
+    assert_code(&f.run("task", "- `src/**`\n- raw", "true", &[]), 0);
+    fs::write(f.repo.join(".gitignore"), "raw/\nsrc/out.csv\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-q", "-m", "ignore"]);
+    fs::create_dir(f.repo.join("raw")).unwrap();
+    for file in ["raw/scan.csv", "src/out.csv"] {
+        fs::write(f.repo.join(file), "mine\n").unwrap();
+    }
+    for file in ["raw", "src/out.csv"] {
+        for args in [&["accept", "task"][..], &["accept", "task", "--squash"][..]] {
+            let out = f.call(args);
+            assert_code(&out, 2);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(stderr.contains(&format!("adds '{file}'")), "{stderr}");
+        }
+        fs::rename(f.repo.join(file), f.dir.join(file.replace('/', "-"))).unwrap();
+    }
+    assert_eq!(fs::read_to_string(f.dir.join("raw/scan.csv")).unwrap(), "mine\n");
+    assert_eq!(fs::read_to_string(f.dir.join("src-out.csv")).unwrap(), "mine\n");
+    assert_code(&f.call(&["accept", "task"]), 0);
+}
+
+#[test]
+fn accept_keeps_changed_copies_replaced_links_and_nested_repositories() {
+    let f = V027Fixture::new("changed-copies");
+    fs::write(f.repo.join(".gitignore"), "conf/\nouts\n").unwrap();
+    fs::create_dir(f.repo.join(".baton")).unwrap();
+    fs::write(
+        f.repo.join(".baton/worktree.toml"),
+        "symlinks = [\"outs\"]\ncopy_files = [\"conf/local.yaml\"]\n",
+    )
+    .unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-q", "-m", "config"]);
+    for dir in ["conf", "outs"] {
+        fs::create_dir(f.repo.join(dir)).unwrap();
+    }
+    fs::write(f.repo.join("conf/local.yaml"), "lr: 1\n").unwrap();
+    f.worker(
+        "cat >/dev/null; echo 'lr: 3' > conf/local.yaml; rm outs; mkdir outs; echo 1 > outs/result.csv; \
+         mkdir -p src/sub; cd src/sub; git init -q; echo code > code.py; git add .; \
+         git -c user.name=w -c user.email=w@localhost commit -q -m sub; cd ../..",
+    );
+    assert_code(&f.run("task", "- `src/**`", "true", &[]), 0);
+    let out = f.call(&["accept", "task"]);
+    assert_code(&out, 0);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("not merged: conf/, outs/, src/sub."), "{stderr}");
+    let wt = f.home.join("wt/task");
+    for file in ["conf/local.yaml", "outs/result.csv", "src/sub/code.py"] {
+        assert!(wt.join(file).is_file(), "{file}");
+    }
+    assert_code(&f.call(&["drop", "task"]), 0);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn gc_unlocks_a_task_whose_accept_was_killed() {
+    let f = V027Fixture::new("killed-accept");
+    // The pattern `data/` does not match baton's own link, which the kill leaves behind.
+    fs::write(f.repo.join(".gitignore"), "data/\n").unwrap();
+    fs::create_dir(f.repo.join(".baton")).unwrap();
+    fs::write(f.repo.join(".baton/worktree.toml"), "symlinks = [\"data\"]\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-q", "-m", "config"]);
+    fs::create_dir(f.repo.join("data")).unwrap();
+    fs::write(f.repo.join("data/scan.csv"), "only copy\n").unwrap();
+    let check_pid = f.dir.join("check.pid");
+    // Hangs only the first time accept repeats it on top of the first task.
+    let hangs = format!(
+        "if [ -f src/first.txt ] && [ ! -e '{0}' ]; then echo $$ > '{0}'; exec sleep 60; fi",
+        check_pid.display()
+    );
+    for (id, check) in [("first", "true"), ("second", hangs.as_str())] {
+        assert_code(&f.run(id, "- `src/**`", check, &[]), 0);
+    }
+    assert_code(&f.call(&["accept", "first"]), 0);
+    let mut accept = f
+        .command()
+        .args(["accept", "second", "--rebase-verify"])
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if fs::read_to_string(&check_pid).is_ok_and(|s| s.ends_with('\n')) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let lock = f.task("second").join("active.lock");
+    let gc = |args: &[&str]| -> Value {
+        let out = f.call(args);
+        assert_code(&out, 0);
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(gc(&["gc", "--json"])["unlocked_tasks"], json!([]));
+    assert!(lock.exists());
+    accept.kill().unwrap();
+    accept.wait().unwrap();
+    let pid = fs::read_to_string(&check_pid).unwrap();
+    Command::new("/bin/kill").arg(pid.trim()).status().unwrap();
+
+    let out = f.call(&["drop", "second"]);
+    assert_code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("baton gc"));
+    // In another PID namespace it could be a review, which leaves these files alone for up to
+    // the task's timeout of 30 minutes.
+    let owner = fs::read_to_string(&lock).unwrap();
+    fs::write(&lock, "1\nelsewhere pid:[1]\n").unwrap();
+    for (minutes, unlocked) in [(20, json!([])), (40, json!(["second"]))] {
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(minutes * 60);
+        for name in ["active.lock", "status.json"] {
+            let file = fs::OpenOptions::new().append(true).open(f.task("second").join(name)).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        assert_eq!(gc(&["gc", "--dry-run", "--json"])["unlocked_tasks"], unlocked);
+    }
+    fs::write(&lock, owner).unwrap();
+    assert_eq!(gc(&["gc", "--dry-run", "--json"])["unlocked_tasks"], json!(["second"]));
+    assert!(lock.exists());
+    assert_eq!(gc(&["gc", "--json"])["unlocked_tasks"], json!(["second"]));
+    assert!(!lock.exists());
+    assert_eq!(f.read_json(&f.task("second").join("status.json"))["phase"], "done");
+    // The branch was already rebased, and fix compares it with this commit.
+    assert_eq!(
+        f.read_json(&f.task("second").join("meta.json"))["base_commit"],
+        f.git(&["rev-parse", "HEAD"])
+    );
+    assert_code(&f.call(&["accept", "second", "--rebase-verify"]), 0);
+    assert_eq!(
+        fs::read_to_string(f.repo.join("data/scan.csv")).unwrap(),
+        "only copy\n"
+    );
+}
+
+#[test]
+fn accept_says_when_the_task_was_not_verified() {
+    let f = V027Fixture::new("unverified");
+    f.worker("cat >/dev/null; if [ \"$BATON_TASK\" = bad ]; then echo x > extra.txt; fi");
+    assert_code(&f.run("bad", "- `src/**`", "test -f missing", &[]), 3);
+    assert_code(&f.run("good", "- `src/**`", "true", &[]), 0);
+    let out = f.call(&["accept", "bad"]);
+    assert_code(&out, 0);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("test -f missing"), "{stderr}");
+    assert!(stderr.contains("extra.txt"), "{stderr}");
+    assert!(f.repo.join("extra.txt").is_file());
+    let out = f.call(&["accept", "good"]);
+    assert_code(&out, 0);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
+fn rebase_verify_reports_a_failed_rollback() {
+    let f = V027Fixture::new("rollback");
+    // Inside accept this command cuts the worktree off from git, so verification and rollback fail.
+    let acceptance = "if [ -f src/first.txt ]; then rm .git; fi";
+    for id in ["first", "second"] {
+        let check = if id == "second" { acceptance } else { "true" };
+        assert_code(&f.run(id, "- `src/**`", check, &[]), 0);
+    }
+    assert_code(&f.call(&["accept", "first"]), 0);
+    let out = f.call(&["accept", "second", "--rebase-verify"]);
+    assert_code(&out, 1);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("rebase was not rolled back"), "{stderr}");
+    assert!(stderr.contains("reset --hard"), "{stderr}");
+}
+
+#[test]
+fn edit_run_refuses_a_files_line_that_matches_nothing() {
+    let f = V027Fixture::new("files-line");
+    fs::write(f.repo.join("notes.md"), "x\n").unwrap();
+    for (id, line) in [
+        ("two", "- src/two.txt, src/b.txt"),
+        ("known", "- src/base.txt notes.md"),
+        ("remark", "- `src/remark.txt` (new)"),
+    ] {
+        let out = f.run(id, line, "true", &[]);
+        assert_code(&out, 2);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("one path or glob per line"));
+        assert!(!f.task(id).exists());
+        // A read brief's Files section is only a reading list.
+        assert_code(&f.run(id, line, "true", &["--mode", "read"]), 0);
+    }
+    fs::write(f.repo.join("src/a.txt (old), b.txt"), "x\n").unwrap();
+    let out = f.run(
+        "literal",
+        "- src/a.txt (old), b.txt\n- src/literal.txt",
+        "true",
+        &[],
+    );
+    assert_code(&out, 0);
 }

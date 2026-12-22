@@ -96,6 +96,19 @@ pub fn quota_error(message: &str) -> bool {
         .any(|s| lower.contains(s))
 }
 
+/// Whether a limit message is about this run's model alone ("You've hit your Fable limit").
+pub fn one_model_limit(message: &str, model: &str) -> bool {
+    let (message, model) = (message.to_lowercase(), model.to_lowercase());
+    let words: Vec<&str> = message
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.contains(|c: char| c.is_ascii_alphabetic()))
+        .collect();
+    model
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|name| !["", "claude"].contains(name))
+        .any(|name| words.windows(2).any(|w| w == [name, "limit"]))
+}
+
 /// Check cached Claude Code quota before spawning a headless process.
 /// Returns `Ok(())` when no Claude quota cache exists (fresh machine or fake-worker tests)
 /// or when all active windows still have remaining capacity.
@@ -786,6 +799,12 @@ mod tests {
         }
         for m in ["recursion limit exceeded", "file not found", "error at line 4290"] {
             assert!(!quota_error(m), "{m}");
+        }
+
+        assert!(one_model_limit("You've hit your Fable limit · resets Dec 27", "fable"));
+        assert!(one_model_limit("You've hit your Opus limit", "claude-opus-5-5"));
+        for m in ["You've hit your 5-hour limit", "You've hit your session limit", "You've hit your limit"] {
+            assert!(!one_model_limit(m, "claude-opus-5-5"), "{m}");
         }
     }
 }

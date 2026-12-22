@@ -565,3 +565,11 @@ fn quoted_executable_and_home_paths_remain_single_arguments() {
     assert!(!ids(&plan).contains(&"binary"));
     assert!(!ids(&plan).contains(&"agy-permissions"));
 }
+
+#[test]
+fn claude_manifest_has_no_dependencies() {
+    // Claude Code refuses to load a plugin while one of its dependencies is off or missing.
+    let manifest: Value =
+        serde_json::from_str(include_str!("../plugins/baton/.claude-plugin/plugin.json")).unwrap();
+    assert!(manifest.get("dependencies").is_none());
+}

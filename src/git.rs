@@ -4,13 +4,13 @@ use std::{collections::BTreeSet, path::Path, process::Command};
 pub fn run(cwd: &Path, args: &[&str]) -> Res<String> {
     let out = Command::new("git").current_dir(cwd).args(args).output()?;
     if !out.status.success() {
+        // git reports merge conflicts on stdout.
+        let reason = [out.stderr, out.stdout]
+            .map(|text| String::from_utf8_lossy(&text).trim().to_string())
+            .join("\n");
         return Err(Error::new(
             1,
-            format!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
+            format!("git {}: {}", args.join(" "), reason.trim()),
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -67,6 +67,9 @@ pub fn diffstat(cwd: &Path, base: &str, files: usize) -> Res<String> {
 }
 pub fn commit(cwd: &Path, message: &str) -> Res<()> {
     run(cwd, &["add", "-A", "--", "."])?;
+    commit_staged(cwd, message)
+}
+pub fn commit_staged(cwd: &Path, message: &str) -> Res<()> {
     let staged = run(cwd, &["diff", "--cached", "--name-only"])?;
     if !staged.is_empty() {
         run(

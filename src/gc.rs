@@ -23,6 +23,9 @@ const RECOVERY_NOTES: &str =
 pub struct GcReport {
     pub dry_run: bool,
     pub interrupted_tasks: Vec<String>,
+    /// Finished tasks whose lock was left by a killed accept, drop, fix or review.
+    #[serde(default)]
+    pub unlocked_tasks: Vec<String>,
     pub removed_worktrees: Vec<String>,
     pub pruned_repos: Vec<String>,
     pub freed_ports: Vec<u16>,
@@ -62,11 +65,13 @@ fn proc_pid_alive(pid: u32) -> bool {
 fn kill_pid_alive(pid: u32) -> bool {
     Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
+        .output()
+        // A process that we may not signal is alive too.
+        .map(|out| {
+            out.status.success() || String::from_utf8_lossy(&out.stderr).contains("not permitted")
+        })
         .unwrap_or(false)
 }
 
@@ -117,7 +122,10 @@ fn proc_cmdline_alive(task_id: &str, self_pid: u32) -> bool {
             continue;
         }
         let cmdline = String::from_utf8_lossy(&raw).replace('\0', " ");
+        // A shell that runs `baton wait` or `baton gc` is not the task.
         if cmdline.contains("baton")
+            && !cmdline.contains("baton wait")
+            && !cmdline.contains("baton gc")
             && contains_task_token(&cmdline, task_id)
             && proc_pid_alive(pid)
         {
@@ -151,22 +159,79 @@ fn ps_cmdline_alive(task_id: &str, self_pid: u32) -> bool {
         if pid == 0 || pid == self_pid {
             continue;
         }
-        if cmd.contains("baton") && contains_task_token(cmd, task_id) && pid_alive(pid) {
+        if cmd.contains("baton")
+            && !cmd.contains("baton wait")
+            && !cmd.contains("baton gc")
+            && contains_task_token(cmd, task_id)
+            && pid_alive(pid)
+        {
             return true;
         }
     }
     false
 }
 
-fn task_process_alive(task_dir: &Path, task_id: &str) -> bool {
+/// After a crash another program can get the recorded PID, so the live process must also be baton.
+fn pid_is_baton(pid: u32) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+        return String::from_utf8_lossy(&raw).contains("baton");
+    }
+    Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .map_or(true, |out| {
+            String::from_utf8_lossy(&out.stdout).contains("baton")
+        })
+}
+
+/// Where a PID names the same process as here: this host and PID namespace. None without /proc.
+fn pid_scope() -> Option<String> {
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let namespace = fs::read_link("/proc/self/ns/pid").ok()?;
+    Some(format!("{} {}", host.trim(), namespace.display()))
+}
+
+/// The text of `active.lock`: the owner's PID, then the scope in which it is valid.
+pub fn lock_text(pid: u32) -> String {
+    format!("{pid}\n{}\n", pid_scope().unwrap_or_default())
+}
+
+/// Longer than any step that leaves the task's files alone; a setup hook may take 120 s.
+const SILENCE_LIMIT: Duration = Duration::from_secs(300);
+
+fn recently_written(task_dir: &Path) -> bool {
+    let mut limit = SILENCE_LIMIT;
+    // A review holds the lock of a finished task and writes only to its own folder.
+    if task_dir.join("exit.json").exists() {
+        if let Ok(meta) = paths::read_json::<Meta>(&task_dir.join("meta.json")) {
+            limit = limit.saturating_add(Duration::from_secs(meta.timeout));
+        }
+    }
+    ["status.json", "active.lock"].iter().any(|name| {
+        fs::metadata(task_dir.join(name))
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().map_or(true, |age| age < limit))
+    })
+}
+
+pub fn task_process_alive(task_dir: &Path, task_id: &str) -> bool {
     let lock_path = task_dir.join("active.lock");
     if let Ok(content) = fs::read_to_string(&lock_path) {
-        if let Some(pid) = content
-            .lines()
+        let mut lines = content.lines();
+        if let Some(pid) = lines
             .next()
             .and_then(|line| line.trim().parse::<u32>().ok())
         {
-            return pid_alive(pid);
+            // The PID of another sandbox or host cannot be looked up here.
+            let scope = lines.next().filter(|line| !line.is_empty());
+            if scope.is_some() && scope != pid_scope().as_deref() {
+                return recently_written(task_dir);
+            }
+            return pid_is_baton(pid);
         }
     }
     if task_id.is_empty() {
@@ -327,12 +392,35 @@ pub fn collect(home: &Path, agy_wt_root: &Path, dry_run: bool) -> Res<GcReport> 
                     continue;
                 }
             };
+            let lock_path = task_dir.join("active.lock");
+            let exit_path = task_dir.join("exit.json");
+            if lock_path.exists() && exit_path.exists() && !task_process_alive(&task_dir, &task_id)
+            {
+                report.unlocked_tasks.push(task_id.clone());
+                if !dry_run {
+                    // accept --rebase-verify shows its own progress in status.json.
+                    if matches!(status.phase.as_str(), "starting" | "verifying") {
+                        let done = matches!(paths::read_json(&exit_path), Ok(0 | 6));
+                        status.phase = if done { "done" } else { "failed" }.into();
+                        if let Err(e) = paths::write_json(&status_path, &status) {
+                            report.warnings.push(format!(
+                                "failed to update status.json for task {task_id}: {e}"
+                            ));
+                        }
+                    }
+                    if let Err(e) = fs::remove_file(&lock_path) {
+                        report.warnings.push(format!(
+                            "failed to remove stale active.lock for task {task_id}: {e}"
+                        ));
+                    }
+                }
+            }
             if status.phase == "interrupted" {
                 interrupted_set.insert(task_id.clone());
                 continue;
             }
             if matches!(status.phase.as_str(), "starting" | "working" | "verifying")
-                && !task_dir.join("exit.json").exists()
+                && !exit_path.exists()
                 && !task_process_alive(&task_dir, &task_id)
             {
                 report.interrupted_tasks.push(task_id.clone());
@@ -347,7 +435,6 @@ pub fn collect(home: &Path, agy_wt_root: &Path, dry_run: bool) -> Res<GcReport> 
                         ));
                     }
 
-                    let lock_path = task_dir.join("active.lock");
                     if lock_path.exists() {
                         if let Err(e) = fs::remove_file(&lock_path) {
                             if e.kind() != io::ErrorKind::NotFound {
@@ -398,7 +485,6 @@ pub fn collect(home: &Path, agy_wt_root: &Path, dry_run: bool) -> Res<GcReport> 
                         }
                     }
 
-                    let exit_path = task_dir.join("exit.json");
                     if let Err(e) = paths::write_json(&exit_path, &1_i32) {
                         report.warnings.push(format!(
                             "failed to write recovery exit.json for task {task_id}: {e}"
@@ -618,6 +704,9 @@ pub fn run_gc(home: &Path, agy_wt_root: &Path, dry_run: bool, json: bool) -> Res
         for task in &report.interrupted_tasks {
             println!("{prefix}  interrupted: {task}");
         }
+        for task in &report.unlocked_tasks {
+            println!("{prefix}  unlocked: {task}");
+        }
         for wt in &report.removed_worktrees {
             println!("{prefix}  removed worktree: {wt}");
         }
@@ -634,15 +723,12 @@ pub fn run_gc(home: &Path, agy_wt_root: &Path, dry_run: bool, json: bool) -> Res
     Ok(0)
 }
 
-/// Advisory per-repository merge lock backed by an atomically created file under
-/// `$BATON_HOME/merge-locks/<fnv1a-64>.lock`.
+/// Advisory per-repository merge lock: a system file lock on
+/// `$BATON_HOME/merge-locks/<fnv1a-64>.lock`, released when the file closes or the process dies.
+/// The file stays: deleting it would let two processes lock two different files.
 #[derive(Debug)]
-pub struct RepoMergeLock(PathBuf);
-
-impl Drop for RepoMergeLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
+pub struct RepoMergeLock {
+    _file: fs::File,
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -654,8 +740,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Acquires an exclusive merge-queue lock for `repo_root`, automatically reclaiming locks left
-/// behind by dead processes.
+/// Acquires an exclusive merge-queue lock for `repo_root`.
 pub fn acquire_repo_merge_lock(
     home: &Path,
     repo_root: &Path,
@@ -667,55 +752,16 @@ pub fn acquire_repo_merge_lock(
     fs::create_dir_all(&locks_dir)?;
     let lock_path = locks_dir.join(format!("{hash:016x}.lock"));
 
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
     let deadline = Instant::now() + timeout;
-    let mut immediate_retries = 0_u32;
-
     loop {
-        match fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let body = format!("{}\n{}\n", std::process::id(), repo_root.display());
-                if let Err(e) = file.write_all(body.as_bytes()) {
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(e.into());
-                }
-                return Ok(RepoMergeLock(lock_path));
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let mut retry_immediately = false;
-                match fs::read_to_string(&lock_path) {
-                    Ok(content) => {
-                        if let Some(owner_pid) = content
-                            .lines()
-                            .next()
-                            .and_then(|line| line.trim().parse::<u32>().ok())
-                        {
-                            if !pid_alive(owner_pid) {
-                                match fs::remove_file(&lock_path) {
-                                    Ok(()) => retry_immediately = true,
-                                    Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => {
-                                        retry_immediately = true;
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                        }
-                    }
-                    Err(read_err) if read_err.kind() == io::ErrorKind::NotFound => {
-                        retry_immediately = true;
-                    }
-                    Err(_) => {}
-                }
-
-                if retry_immediately && immediate_retries < 8 {
-                    immediate_retries += 1;
-                    continue;
-                }
-                immediate_retries = 0;
-
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(Error::new(5, "timed out waiting for repository merge lock"));
@@ -723,9 +769,13 @@ pub fn acquire_repo_merge_lock(
                 let remaining = deadline.saturating_duration_since(now);
                 std::thread::sleep(remaining.min(Duration::from_millis(100)));
             }
-            Err(e) => return Err(e.into()),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
+    // baton 0.2.7 and older read the PID to see whether the lock is stale.
+    file.set_len(0)?;
+    file.write_all(format!("{}\n{}\n", std::process::id(), repo_root.display()).as_bytes())?;
+    Ok(RepoMergeLock { _file: file })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -765,7 +815,22 @@ pub fn rebase_task_onto_base(meta: &mut Meta) -> Res<RebaseBackup> {
         .to_string();
     let old_base_commit = meta.base_commit.clone();
 
-    if new_base != meta.base_commit {
+    let contains = |tip: &str, commit: &str| {
+        git::run(worktree, &["merge-base", "--is-ancestor", commit, tip]).is_ok()
+    };
+    // A kill during the rollback leaves the new base in meta.json and the old one in the branch.
+    if new_base != meta.base_commit || !contains("HEAD", &new_base) {
+        // The last commit that the task has from the base branch, found in its reflog. If it was
+        // amended or reset away there since, the rebase must not bring it back.
+        let base_ref = format!("refs/heads/{}", meta.base_branch);
+        let fork = git::run(
+            worktree,
+            &["merge-base", "--fork-point", &base_ref, &old_base_commit],
+        )
+        .unwrap_or_default();
+        let fork = fork.trim();
+        let removed = contains("HEAD", fork) && !contains(&new_base, fork);
+        let upstream = if removed { fork } else { &new_base };
         if let Err(err) = git::run(
             worktree,
             &[
@@ -778,14 +843,19 @@ pub fn rebase_task_onto_base(meta: &mut Meta) -> Res<RebaseBackup> {
                 "-c",
                 "core.hooksPath=/dev/null",
                 "rebase",
+                "--onto",
                 &new_base,
+                upstream,
             ],
         ) {
-            let _ = git::run(worktree, &["rebase", "--abort"]);
+            let undone = match git::run(worktree, &["rebase", "--abort"]) {
+                Ok(_) => "aborted cleanly".to_string(),
+                Err(abort) => format!("abort failed: {abort}"),
+            };
             return Err(Error::new(
                 3,
                 format!(
-                    "rebase onto {} failed (aborted cleanly): {}",
+                    "rebase onto {} failed ({undone}): {}",
                     meta.base_branch, err
                 ),
             ));
@@ -841,7 +911,7 @@ mod tests {
     }
 
     fn dead_pid() -> u32 {
-        let mut child = Command::new("/bin/true")
+        let mut child = Command::new("true")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -927,6 +997,9 @@ mod tests {
         assert!(!pid_alive(0));
         assert!(pid_alive(std::process::id()));
         assert!(!pid_alive(dead_pid()));
+        // Signalling init is not permitted, as it is for the task inside the macOS Codex sandbox.
+        assert!(kill_pid_alive(1));
+        assert!(!kill_pid_alive(dead_pid()));
 
         // On Linux, an unreaped exited child (zombie 'Z') must not be treated as alive.
         #[cfg(target_os = "linux")]
@@ -962,8 +1035,9 @@ mod tests {
         fs::create_dir_all(&task_dir).unwrap();
         fs::write(task_dir.join("active.lock"), "").unwrap();
 
+        // Two commands: a shell such as macOS's bash would exec a single one and lose this cmdline.
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "sleep 30 # baton legacy-live-9876"])
+            .args(["-c", "sleep 30; : baton legacy-live-9876"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1329,7 +1403,9 @@ mod tests {
 
         // First acquire succeeds; second concurrent acquire via non-canonical alias times out (code 5).
         let lock1 = acquire_repo_merge_lock(&home, &repo, Duration::from_secs(1)).unwrap();
-        let lock_path = lock1.0.clone();
+        let canon = fs::canonicalize(&repo).unwrap();
+        let hash = fnv1a_64(canon.as_os_str().as_encoded_bytes());
+        let lock_path = home.join(format!("merge-locks/{hash:016x}.lock"));
         assert!(lock_path.is_file());
 
         let repo_alias = repo.join(".");
@@ -1347,23 +1423,55 @@ mod tests {
         std::thread::sleep(Duration::from_millis(120));
         drop(lock1);
         let handoff_lock = waiter.join().unwrap().unwrap();
-        assert_eq!(handoff_lock.0, lock_path);
+        assert!(acquire_repo_merge_lock(&home, &repo, Duration::ZERO).is_err());
         drop(handoff_lock);
-        assert!(!lock_path.exists());
 
-        // Plant a stale lock owned by a dead PID and verify automatic immediate reclaim.
+        // A file left by a dead process does not block, whatever it says.
         let stale_pid = dead_pid();
-        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
         fs::write(&lock_path, format!("{stale_pid}\n{}\n", repo.display())).unwrap();
 
-        let lock2 = acquire_repo_merge_lock(&home, &repo, Duration::ZERO).unwrap();
-        let contents = fs::read_to_string(&lock2.0).unwrap();
+        // Not ZERO: a child forked by another test holds the open file until it execs.
+        let lock2 = acquire_repo_merge_lock(&home, &repo, Duration::from_secs(1)).unwrap();
+        let contents = fs::read_to_string(&lock_path).unwrap();
         assert_eq!(
-            contents.lines().next().unwrap().trim(),
-            std::process::id().to_string()
+            contents,
+            format!("{}\n{}\n", std::process::id(), repo.display())
         );
         drop(lock2);
-        assert!(!lock_path.exists());
+        drop(acquire_repo_merge_lock(&home, &repo, Duration::from_secs(1)).unwrap());
+    }
+
+    #[test]
+    fn repo_merge_lock_has_one_holder_after_a_crash() {
+        let tmp = TempDir::new("merge-lock-race");
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        drop(acquire_repo_merge_lock(&home, &repo, Duration::ZERO).unwrap());
+        let canon = fs::canonicalize(&repo).unwrap();
+        let hash = fnv1a_64(canon.as_os_str().as_encoded_bytes());
+        let lock_path = home.join(format!("merge-locks/{hash:016x}.lock"));
+        let stale = format!("{}\n{}\n", dead_pid(), repo.display());
+
+        for round in 0..500 {
+            fs::write(&lock_path, &stale).unwrap();
+            let start = std::sync::Barrier::new(4);
+            let held: Vec<_> = std::thread::scope(|scope| {
+                let waiters: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            acquire_repo_merge_lock(&home, &repo, Duration::ZERO).ok()
+                        })
+                    })
+                    .collect();
+                waiters
+                    .into_iter()
+                    .filter_map(|w| w.join().unwrap())
+                    .collect()
+            });
+            assert!(held.len() < 2, "{} holders in round {round}", held.len());
+        }
     }
 
     #[test]
@@ -1477,6 +1585,14 @@ mod tests {
         assert_eq!(
             fs::read_to_string(wt2.join("file_a.txt")).unwrap(),
             "initial a\n"
+        );
+
+        // A kill during the rollback leaves the new base recorded: the task is rebased again.
+        meta2.base_commit = new_main.clone();
+        rebase_task_onto_base(&mut meta2).unwrap();
+        assert_eq!(
+            git::run(&wt2, &["rev-parse", "HEAD^"]).unwrap().trim(),
+            new_main
         );
 
         // Worktree 3 edits shared.txt conflictingly -> rebase fails with code 3 and aborts cleanly.

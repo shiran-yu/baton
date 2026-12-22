@@ -2,7 +2,8 @@
 //! grant served through a third-party relay, or on another provider of ~/.pi/agent/models.json
 //! named by `--model <provider>/<id>` (e.g. nebius/moonshotai/Kimi-K3.1-Pro). pi runs in any
 //! repository (user, 2026-12-11: the ~/code/comps-only rule is lifted), but never on anything
-//! named qmri or FlowQmap (`guard`), because the relay sees every prompt and file the model reads.
+//! named qmri or FlowQmap or listed in `<baton home>/pi-deny` (`guard`), because the relay sees
+//! every prompt and file the model reads.
 //!
 //! pi has no sandbox of its own: it runs in a user+mount namespace with $HOME read-only, the
 //! worktree writable in edit mode (read-only in read mode), and only the task folder (pi's
@@ -120,8 +121,20 @@ fn user_home() -> PathBuf {
     crate::usage::user_home()
 }
 
-/// The data-safety guard: refuses any path naming qmri or FlowQmap.
+/// The data-safety guard: refuses any path naming qmri or FlowQmap, or containing a fragment
+/// listed in `<baton home>/pi-deny` (one per line, `#` starts a comment).
 pub fn guard(paths: &[&Path]) -> Result<(), String> {
+    let list = paths::home().map_err(|e| e.to_string())?.join("pi-deny");
+    let denied = match fs::read_to_string(&list) {
+        Ok(text) => text.to_lowercase(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("pi refuses every path: cannot read {}: {e}", list.display())),
+    };
+    let denied: Vec<&str> = denied
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim().trim_end_matches('/'))
+        .filter(|fragment| !fragment.is_empty())
+        .collect();
     for path in paths {
         // Check both the path as given and where it resolves, so a symlink cannot hide either.
         let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -131,6 +144,13 @@ pub fn guard(paths: &[&Path]) -> Result<(), String> {
                 return Err(format!(
                     "pi refuses {}: qmri/FlowQmap code never goes to the research credit relay",
                     path.display()
+                ));
+            }
+            if denied.iter().any(|fragment| lower.contains(fragment)) {
+                return Err(format!(
+                    "pi refuses {}: its path is listed in {}",
+                    path.display(),
+                    list.display()
                 ));
             }
         }

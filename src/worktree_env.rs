@@ -1,5 +1,5 @@
 //! Paseo-inspired worktree environment hot-mount, lifecycle hooks, and collision-free port isolation.
-use crate::{paths, process, Error, Res};
+use crate::{git, paths, process, Error, Res};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -19,10 +19,22 @@ const PORT_PROBE_LIMIT: u64 = 256;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const ENV_FILE: &str = "worktree_env.json";
-
-fn default_share_cargo_target() -> bool {
-    true
-}
+// Ignored names that a build or test run recreates. Not build/ or dist/: those can hold results.
+const BUILD_OUTPUT: [&str; 13] = [
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    ".lake",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".ipynb_checkpoints",
+    ".hypothesis",
+    ".coverage",
+    ".DS_Store",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeConfig {
@@ -30,7 +42,8 @@ pub struct WorktreeConfig {
     pub symlinks: Vec<String>,
     #[serde(default)]
     pub copy_files: Vec<String>,
-    #[serde(default = "default_share_cargo_target")]
+    // Off by default: with a shared target/ the base repository runs the worker's binaries.
+    #[serde(default)]
     pub share_cargo_target: bool,
     #[serde(default)]
     pub setup: Vec<String>,
@@ -47,7 +60,7 @@ impl Default for WorktreeConfig {
         Self {
             symlinks: vec![".venv".into(), "node_modules".into()],
             copy_files: Vec::new(),
-            share_cargo_target: true,
+            share_cargo_target: false,
             setup: Vec::new(),
             teardown: Vec::new(),
             port_base: None,
@@ -253,6 +266,12 @@ fn prepare_with_port(
         if !cfg.explicit_config && !git_is_ignored(repo_root, rel) {
             continue;
         }
+        if !cfg.explicit_config && rel == ".venv" && venv_imports_repo(&src, &abs_repo_root) {
+            eprintln!(
+                "baton: .venv is not linked into the worktree: it has an editable install of this repository, so tests would import the base code. Set `setup` or `symlinks` in .baton/worktree.toml."
+            );
+            continue;
+        }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -340,7 +359,12 @@ pub fn injected_paths(task_dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-pub fn strip_injected_symlinks(task_dir: &Path, worktree: &Path) -> Res<()> {
+/// With `repo_root`, a copied file that differs from the one there stays: somebody edited it.
+pub fn strip_injected_symlinks(
+    task_dir: &Path,
+    worktree: &Path,
+    repo_root: Option<&Path>,
+) -> Res<()> {
     let Some(prepared) = load_prepared(task_dir) else {
         return Ok(());
     };
@@ -369,7 +393,10 @@ pub fn strip_injected_symlinks(task_dir: &Path, worktree: &Path) -> Res<()> {
         let path = worktree.join(rel);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_file() => {
-                if !git_is_tracked(worktree, rel) && !git_is_ignored(worktree, rel) {
+                if repo_root.is_none_or(|root| is_unchanged_copy(root, worktree, rel))
+                    && !git_is_tracked(worktree, rel)
+                    && !git_is_ignored(worktree, rel)
+                {
                     fs::remove_file(&path)?;
                 }
             }
@@ -478,6 +505,69 @@ fn absolute_path(path: &Path) -> Res<PathBuf> {
     } else {
         std::env::current_dir()?.join(path)
     })
+}
+
+/// True when a package in `venv` is an editable install from inside `repo_root` (PEP 610).
+fn venv_imports_repo(venv: &Path, repo_root: &Path) -> bool {
+    let entries = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+    let root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    entries(venv.join("lib"))
+        .flat_map(|python| entries(python.path().join("site-packages")))
+        .filter_map(|package| fs::read(package.path().join("direct_url.json")).ok())
+        .filter_map(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .filter(|origin| origin["dir_info"]["editable"] == true)
+        .any(|origin| {
+            let url = origin["url"].as_str().unwrap_or_default();
+            // A path that cannot be resolved counts as inside: a missing link fails loudly.
+            fs::canonicalize(url.trim_start_matches("file://"))
+                .map_or(true, |source| source.starts_with(&root))
+        })
+}
+
+fn is_unchanged_copy(repo_root: &Path, worktree: &Path, rel: &str) -> bool {
+    fs::read(worktree.join(rel))
+        .is_ok_and(|copy| fs::read(repo_root.join(rel)).is_ok_and(|source| copy == source))
+}
+
+/// Files left in the worktree after a merge, without build output and unchanged copied files.
+pub fn unmerged_files(task_dir: &Path, repo_root: &Path, worktree: &Path) -> Res<Vec<String>> {
+    let mut injected = injected_paths(task_dir);
+    // A copy that changed, or a folder in place of a link, is the worker's.
+    injected.retain(|path| is_unchanged_copy(repo_root, worktree, path));
+    // Of a repository made inside the worktree, only the commit id is merged.
+    let tracked = git::run(worktree, &["ls-files", "--stage", "-z"])?;
+    let nested = tracked
+        .split('\0')
+        .filter(|entry| entry.starts_with("160000 "))
+        .filter_map(|entry| Some(entry.split_once('\t')?.1))
+        .filter(|path| worktree.join(path).join(".git").is_dir());
+    // With status.showUntrackedFiles=no git would list no ignored files either.
+    let status = git::run(
+        worktree,
+        &["status", "--porcelain", "--ignored", "--untracked-files=normal", "--no-renames", "-z"],
+    )?;
+    // git names an ignored folder instead of the copied files in it.
+    let only_copies = |folder: &str| {
+        injected.iter().any(|copy| copy.starts_with(folder))
+            && git::run(worktree, &["ls-files", "--others", "-z", "--", folder])
+                .is_ok_and(|files| files.split('\0').all(|f| f.is_empty() || injected.contains(f)))
+    };
+    Ok(status
+        .split('\0')
+        .filter_map(|entry| entry.get(3..))
+        .filter(|path| !path.ends_with('/') || !only_copies(path))
+        .filter(|path| {
+            let path = path.trim_end_matches('/');
+            let name = path.rsplit('/').next().unwrap_or(path);
+            !injected.contains(path)
+                && !BUILD_OUTPUT.contains(&name)
+                && ![".pyc", ".o", ".so", ".egg-info"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        })
+        .chain(nested)
+        .map(String::from)
+        .collect())
 }
 
 fn git_is_ignored(cwd: &Path, rel: &str) -> bool {
@@ -591,7 +681,7 @@ impl<'a> TomlParser<'a> {
         let mut cfg = WorktreeConfig {
             symlinks: Vec::new(),
             copy_files: Vec::new(),
-            share_cargo_target: true,
+            share_cargo_target: false,
             setup: Vec::new(),
             teardown: Vec::new(),
             port_base: None,
@@ -790,7 +880,6 @@ impl<'a> TomlParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -838,7 +927,7 @@ mod tests {
         let cfg = load_config(tmp.path()).expect("default config");
         assert_eq!(cfg.symlinks, vec![".venv", "node_modules"]);
         assert!(cfg.copy_files.is_empty());
-        assert!(cfg.share_cargo_target);
+        assert!(!cfg.share_cargo_target);
         assert!(cfg.setup.is_empty());
         assert!(cfg.teardown.is_empty());
         assert_eq!(cfg.port_base, None);
@@ -906,7 +995,7 @@ teardown = [
         let cfg = load_config(tmp.path()).expect("parse crlf toml");
         assert!(cfg.explicit_config);
         assert!(cfg.symlinks.is_empty());
-        assert!(cfg.share_cargo_target);
+        assert!(!cfg.share_cargo_target);
         assert_eq!(cfg.setup, vec!["echo ok"]);
         assert_eq!(cfg.port_base, None);
     }
@@ -948,7 +1037,7 @@ teardown = [
         assert!(cfg.explicit_config);
         assert_eq!(cfg.symlinks, vec!["from-json"]);
         assert_eq!(cfg.copy_files, vec![".env"]);
-        assert!(cfg.share_cargo_target);
+        assert!(!cfg.share_cargo_target);
         assert_eq!(cfg.port_base, Some(44000));
     }
 
@@ -1021,7 +1110,16 @@ teardown = [
         assert!(!home.join(format!("ports/{p1}.lock")).exists());
 
         // OS TCP bind collision: hold p1 via TcpListener, allocator skips p1 and leaves no stale lock.
-        let _listener = TcpListener::bind(("127.0.0.1", p1)).expect("bind p1");
+        // Retry: a child just forked by a parallel test holds the allocator's probe socket until exec.
+        let _listener = (0..100)
+            .find_map(|_| {
+                let listener = TcpListener::bind(("127.0.0.1", p1)).ok();
+                if listener.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                listener
+            })
+            .expect("bind p1");
         let p3 = allocate_port(home, "task-alpha", Some(42000)).expect("alloc p3");
         assert_ne!(p3, p1);
         assert_ne!(p3, p2);
@@ -1042,7 +1140,7 @@ teardown = [
     }
 
     #[test]
-    fn prepare_zero_config_respects_gitignore_and_shares_cargo_target() {
+    fn prepare_zero_config_respects_gitignore_and_keeps_cargo_target_apart() {
         let tmp = TempDir::new("zero-config");
         let home = tmp.path().join("home");
         let task_dir = home.join("tasks/t-zero");
@@ -1072,10 +1170,7 @@ teardown = [
             format!("http://127.0.0.1:{}", prepared.port)
         );
         assert_eq!(env_map["BATON_TASK"], "t-zero");
-        assert_eq!(
-            env_map.get("CARGO_TARGET_DIR").map(String::as_str),
-            Some(repo.join("target").display().to_string().as_str())
-        );
+        assert_eq!(env_map.get("CARGO_TARGET_DIR"), None);
 
         let loaded = load_prepared(&task_dir).expect("load prepared");
         assert_eq!(loaded, prepared);
@@ -1086,6 +1181,37 @@ teardown = [
 
         let freed = teardown(&home, &task_dir, &repo, &wt, "t-zero");
         assert_eq!(freed, vec![prepared.port]);
+    }
+
+    #[test]
+    fn prepare_skips_a_venv_with_an_editable_install_of_the_repo() {
+        let tmp = TempDir::new("editable");
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        init_git_repo(&repo, Some(".venv/\n"));
+        let info = repo.join(".venv/lib/python3.12/site-packages/demo-1.0.dist-info");
+        fs::create_dir_all(&info).unwrap();
+
+        for (id, source, linked) in [
+            ("other", tmp.path().to_path_buf(), true),
+            ("own", repo.clone(), false),
+            ("sub", repo.join("packages/demo"), false),
+        ] {
+            fs::create_dir_all(&source).unwrap();
+            fs::write(
+                info.join("direct_url.json"),
+                format!(
+                    r#"{{"url":"file://{}","dir_info":{{"editable":true}}}}"#,
+                    source.display()
+                ),
+            )
+            .unwrap();
+            let wt = tmp.path().join(format!("wt-{id}"));
+            add_worktree(&repo, &wt, &format!("baton/{id}"));
+            let task_dir = home.join("tasks").join(id);
+            let prepared = prepare(&home, &task_dir, &repo, &wt, id).expect("prepare");
+            assert_eq!(!prepared.created_symlinks.is_empty(), linked, "{id}");
+        }
     }
 
     #[test]
@@ -1152,7 +1278,7 @@ teardown = [
         );
 
         // strip removes symlink and unignored copy, but preserves gitignored copy.
-        strip_injected_symlinks(&task_dir, &wt).expect("strip");
+        strip_injected_symlinks(&task_dir, &wt, None).expect("strip");
         assert!(fs::symlink_metadata(wt.join(".venv")).is_err());
         assert!(!wt.join(".env.unignored").exists());
         assert!(wt.join(".env.ignored").is_file());
@@ -1180,7 +1306,7 @@ teardown = [
         // Safety check: if a symlink path is replaced with a regular file, strip must NOT delete it.
         fs::remove_file(wt.join(".venv")).unwrap();
         fs::write(wt.join(".venv"), "real file").unwrap();
-        strip_injected_symlinks(&task_dir, &wt).expect("strip preserves regular file");
+        strip_injected_symlinks(&task_dir, &wt, None).expect("strip preserves regular file");
         assert_eq!(fs::read_to_string(wt.join(".venv")).unwrap(), "real file");
 
         // Teardown runs teardown hook with prepared envs and frees port lock.

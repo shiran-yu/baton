@@ -17,5 +17,5 @@ yourself; baton does the work and the checking.
    `manage_task` to poll and never launch a second `baton wait` while one is running). Only after
    that command finishes with exit code 7 (still running), run `baton wait <task id> --max 570`
    once more. Any other exit code means it finished and the last line printed is the result JSON.
-3. Reply with that result JSON line verbatim and nothing else. If a command fails to start, reply
-   with one line: the error text.
+3. Reply with that result JSON line verbatim and nothing else. If there is none, because a command
+   failed to start or `wait` says the task was interrupted, reply with one line: the error text.

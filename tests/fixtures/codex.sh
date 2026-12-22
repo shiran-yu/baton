@@ -35,6 +35,7 @@ esac
 printf '%s\n' '{"type":"thread.started","thread_id":"fake-thread-123"}' '{"type":"turn.started"}'
 case "$input" in
     *FAKE_QUOTA*) printf '%s\n' '{"type":"turn.failed","error":{"message":"You have reached your usage limit.\nTry later."}}'; exit 1 ;;
+    *FAKE_LOGIN*) printf '%s\n' '{"type":"turn.failed","error":{"message":"Your access token could not be refreshed. Please log out and sign in again."}}'; exit 1 ;;
     *FAKE_RATE_LIMIT*) printf '%s\n' '{"type":"error","message":"rate limit reached"}'; exit 0 ;;
     *FAKE_LIVE*)
         day=$(date -u -d yesterday +%Y/%m/%d 2>/dev/null || date -u -v-1d +%Y/%m/%d)

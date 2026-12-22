@@ -50,6 +50,12 @@ pub struct Source {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Why the last read failed; the numbers are then the last good ones, from `fetched_at`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
+    /// Claude: the account folder the numbers came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -177,7 +183,8 @@ fn live_codex() -> Res<Source> {
     let mut process = process::Running::spawn(
         Command::new(process::executable("codex")).arg("app-server"),
         true,
-    )?;
+    )
+    .map_err(|_| Error::new(4, crate::codex::MISSING))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let input = process.child.stdin.as_mut().ok_or_else(invalid)?;
     writeln!(
@@ -211,7 +218,28 @@ fn live_codex() -> Res<Source> {
             input.flush()?;
         } else if v["id"] == 2 {
             // return parse_codex(&v, paths::now(), false);
-            let mut source = parse_codex(&v, paths::now(), false)?;
+            let message = v["error"]["message"].as_str().unwrap_or("").to_lowercase();
+            // An API key works, but has no limits to read.
+            let api_key = message.contains("chatgpt authentication required");
+            if !v["error"].is_null() && !api_key {
+                return Err(Error::new(
+                    4,
+                    if crate::codex::login_error(&message) {
+                        crate::codex::LOGIN
+                    } else {
+                        "codex could not read its limits"
+                    },
+                ));
+            }
+            let mut source = if api_key {
+                Source {
+                    agent: "codex".into(),
+                    plan_type: Some("api key".into()),
+                    ..Source::default()
+                }
+            } else {
+                parse_codex(&v, paths::now(), false)?
+            };
             // Then the models this account may run; a failure or timeout leaves codex::MODEL.
             if let Some(input) = process.child.stdin.as_mut() {
                 let _ = writeln!(input, "{}", json!({"id":3,"method":"model/list","params":{}}));
@@ -545,15 +573,32 @@ pub fn parse_claude(v: &Value, now: u64) -> Res<Source> {
         ..Source::default()
     })
 }
-fn claude() -> Res<Source> {
-    let dir = std::env::var_os("BATON_CLAUDE_STORE")
+/// The account folder this process's Claude numbers come from.
+fn claude_store() -> PathBuf {
+    std::env::var_os("BATON_CLAUDE_STORE")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("CLAUDE_CONFIG_DIR").map(|d| PathBuf::from(d).join("usage-accounts"))
         })
-        .unwrap_or_else(|| user_home().join(".claude/usage-accounts"));
+        .unwrap_or_else(|| user_home().join(".claude/usage-accounts"))
+}
+/// Whether a source's `store` is this process's Claude account; the other agents have none.
+pub fn this_account(store: Option<&str>) -> bool {
+    store.is_none_or(|s| Path::new(s) == claude_store())
+}
+fn claude_source() -> Source {
+    let mut source = claude().unwrap_or_else(|e| Source {
+        agent: "claude".into(),
+        error: Some(e.to_string()),
+        ..Source::default()
+    });
+    source.store = Some(claude_store().to_string_lossy().into());
+    source
+}
+fn claude() -> Res<Source> {
     // Never propagate store contents or parser errors: these files can contain credentials.
-    let entries = fs::read_dir(dir).map_err(|_| Error::new(1, "Claude usage store unavailable"))?;
+    let entries = fs::read_dir(claude_store())
+        .map_err(|_| Error::new(1, "Claude usage store unavailable"))?;
     let mut latest = None;
     for entry in entries.flatten() {
         if entry.path().extension().is_none_or(|s| s != "json") {
@@ -584,9 +629,14 @@ pub fn user_home() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_default()
 }
+/// The cached usage, without the Claude numbers of another account.
 pub fn cache(home: &Path) -> Option<Snapshot> {
-    paths::read_json(&home.join("usage.json")).ok()
+    let mut snapshot: Snapshot = paths::read_json(&home.join("usage.json")).ok()?;
+    snapshot.agents.retain(|a| this_account(a.store.as_deref()));
+    Some(snapshot)
 }
+/// Kept numbers older than this say nothing: the shortest window has started again.
+const STALE_LIMIT: u64 = 18000;
 /// Seconds an opencode exhausted mark holds: its free tier publishes no reset time.
 const OPENCODE_COOLDOWN: u64 = 3600;
 
@@ -705,6 +755,13 @@ pub fn mark_exhausted(home: &Path, agent: &str, message: &str) -> Res<()> {
         }
         &mut root[agent]
     };
+    // The mark goes on this account's numbers, never on another's.
+    if agent == "claude" {
+        if !this_account(source["store"].as_str()) {
+            *source = serde_json::to_value(claude_source())?;
+        }
+        source["store"] = json!(claude_store().to_string_lossy());
+    }
     source["error"] = json!(message);
     source["exhausted"] = json!(true);
     // When the mark was set: opencode's lapses after OPENCODE_COOLDOWN.
@@ -748,7 +805,7 @@ fn window_rolled_over(previous: &Value, current: &Source) -> bool {
 
 pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
     if !refresh {
-        if let Some(snapshot) = cache(home) {
+        if let Some(mut snapshot) = cache(home) {
             let now = paths::now();
             let reset_crossed = snapshot
                 .agents
@@ -764,6 +821,11 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
                     .filter(|agent| crate::pi::PI_ROUTED || **agent != "pi")
                     .all(|agent| snapshot.agents.iter().any(|a| a.agent == *agent))
                 {
+                    // After an account switch only Claude is read again: a local file.
+                    if !snapshot.agents.iter().any(|a| a.agent == "claude") {
+                        snapshot.agents.push(claude_source());
+                        paths::write_json(&home.join("usage.json"), &snapshot)?;
+                    }
                     return Ok(snapshot);
                 }
             }
@@ -775,6 +837,10 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
         ("pi", live_pi),
         ("codex", || {
             live_codex().or_else(|live| {
+                // Codex answered that it cannot read its limits: old rollouts would hide that.
+                if live.code == 4 {
+                    return Err(live);
+                }
                 fallback_codex().map_err(|stale| {
                     Error::new(stale.code, format!("live read: {live}; rollouts: {stale}"))
                 })
@@ -792,7 +858,7 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
             )?;
             parse_agy(&serde_json::from_str(&raw)?, paths::now())
         }),
-        ("claude", claude),
+        ("claude", || Ok(claude_source())),
         ("copilot", live_copilot),
         ("opencode", live_opencode),
     ];
@@ -814,17 +880,63 @@ pub fn read(home: &Path, refresh: bool) -> Res<Snapshot> {
                 })
         })
         .collect();
+    let previous = crate::quota::Usage::cached(home);
+    for current in &mut agents {
+        let source = previous.source(&current.agent);
+        if current.agent == "codex" {
+            // Only a live read shows that a lost login is back; a timeout or a rollout does not.
+            if crate::codex::login_lost(source) && (current.error.is_some() || current.stale) {
+                *current = Source {
+                    agent: "codex".into(),
+                    error: source["error"].as_str().map(String::from),
+                    ..Source::default()
+                };
+            }
+            continue;
+        }
+        // An ended Copilot subscription is an answer, not a failed read.
+        if current.error.is_none() || current.error.as_deref() == Some(COPILOT_ENDED) {
+            continue;
+        }
+        // One failed read keeps the last good numbers of the windows still open, with their age.
+        let Ok(mut last) = serde_json::from_value::<Source>(source.clone()) else {
+            continue;
+        };
+        let now = paths::now();
+        last.windows.retain(|w| w.resets_at > now);
+        last.fetched_at = last.fetched_at.or(previous.0["fetched_at"].as_u64());
+        if last.error.is_none()
+            && !last.windows.is_empty()
+            && last.fetched_at.is_some_and(|t| now.saturating_sub(t) < STALE_LIMIT)
+        {
+            last.stale = true;
+            last.read_error = current.error.take();
+            *current = last;
+        }
+    }
     if !refresh {
         // Routing also accepts keyed/raw caches. Keep terminal failures sticky in all
         // supported cache layouts, even when the five-minute usage cache expires.
-        let previous = crate::quota::Usage::cached(home);
         for current in &mut agents {
+            let source = previous.source(&current.agent);
             // agy's /usage is free and per bucket: a live read replaces a sticky mark, so a run that
             // used up Argon never blocks Hydrogen past the next read.
-            if current.agent == "agy" && current.error.is_none() {
+            // A live Codex read likewise ends a lost-login mark.
+            if current.error.is_none()
+                && (current.agent == "agy" || crate::codex::login_lost(source))
+            {
                 continue;
             }
-            let source = previous.source(&current.agent);
+            // The limit of a ChatGPT login says nothing about an API key, which has no windows, nor
+            // the reverse.
+            let no_windows = source["windows"].as_array().is_none_or(|w| w.is_empty());
+            if current.agent == "codex"
+                && current.error.is_none()
+                && !current.stale
+                && current.windows.is_empty() != no_windows
+            {
+                continue;
+            }
             // opencode has no usage read to clear its mark: the mark lapses after an hour.
             // pi's mark lapses the same way; a balance read below the floor keeps it out meanwhile.
             if ["opencode", "pi"].contains(&current.agent.as_str())
@@ -919,13 +1031,16 @@ pub fn table(snapshot: &Snapshot) -> String {
                 s.quota_reset_date.as_deref().unwrap_or("unknown")
             ));
         }
-        if s.agent == "codex" {
+        if s.agent == "codex" && !s.windows.is_empty() {
             out.push_str(&format!(
                 "   pace {:.1}",
                 s.windows.iter().map(|w| w.pace).fold(0.0, f64::max)
             ));
         }
-        if s.stale {
+        if let (Some(error), Some(read)) = (&s.read_error, s.fetched_at) {
+            let minutes = paths::now().saturating_sub(read) / 60;
+            out.push_str(&format!(" [{minutes} min old: {error}]"));
+        } else if s.stale {
             out.push_str(" [stale]");
         }
         out.push('\n');

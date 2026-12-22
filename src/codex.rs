@@ -291,6 +291,7 @@ pub fn run(
     let mut failed_event = false;
     let mut timed_out = false;
     let mut exhausted = false;
+    let mut login = false;
     let mut rollout = Rollout::default();
     let mut completed = false;
     let mut disconnected = false;
@@ -366,7 +367,9 @@ pub fn run(
                                     .or(event["error"].as_str())
                                     .unwrap_or("Codex turn failed");
                                 error = one_line(msg);
-                                exhausted |= quota_error("codex", msg);
+                                // "Reconnecting... 2/5 (...)" is a retry; turn.failed gives the verdict.
+                                login |= login_error(msg) && !msg.starts_with("Reconnecting");
+                                exhausted |= login || quota_error("codex", msg);
                                 progress.log(msg)?;
                             }
                             _ => {}
@@ -376,6 +379,7 @@ pub fn run(
                 Ok(Event::Stderr(line)) => {
                     progress.log(&line)?;
                     if quota_error("codex", &line) {
+                        login |= login_error(&line);
                         exhausted = true;
                         failed_event = true;
                         error = one_line(&line);
@@ -404,6 +408,9 @@ pub fn run(
         if exited.is_some() && disconnected {
             break;
         }
+    }
+    if login {
+        error = format!("{LOGIN} ({error})");
     }
     // With --output-schema the last agent message is the result; `exec resume` has no -o.
     if !last.exists() && !final_message.is_empty() {
@@ -439,6 +446,25 @@ pub fn quota_error(agent: &str, message: &str) -> bool {
         || ["authentication required", "not logged in"]
             .iter()
             .any(|s| lower.contains(s))
+}
+
+/// Starts every report of a missing, expired or revoked Codex login.
+pub const LOGIN: &str = "codex login expired or missing; run `codex logout`, then `codex login`";
+
+/// The quota error when the Codex program does not start.
+pub const MISSING: &str = "codex is not installed or cannot be started";
+
+/// Whether an error Codex reports about its own requests means that the login is gone.
+pub fn login_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    ["authentication required", "not logged in", "sign in again", "401 unauthorized"]
+        .iter()
+        .any(|s| lower.contains(s))
+}
+
+/// Whether a cached usage source records a lost Codex login.
+pub fn login_lost(source: &Value) -> bool {
+    source["error"].as_str().is_some_and(|e| e.starts_with(LOGIN))
 }
 
 #[derive(Default)]

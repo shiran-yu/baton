@@ -1047,7 +1047,8 @@ fn worker_environment_allowlist_and_agy_read_tools() {
         .unwrap();
     code(&out, 0);
     // Read mode names the root as a workspace and lists the brief's files as absolute paths.
-    let repo = f.repo.to_str().unwrap();
+    let repo = fs::canonicalize(&f.repo).unwrap();
+    let repo = repo.to_str().unwrap();
     let args = fs::read_to_string(f.task("env-agy").join("agy-argv.txt")).unwrap();
     assert!(args.ends_with(&format!("--add-dir\n{repo}\n")));
     let turns = fs::read_to_string(f.task("env-agy").join("agy-turns.jsonl")).unwrap();
@@ -1436,6 +1437,25 @@ echo '{"type":"agent_settled","aborted":false}'
     let out = pi(&flow, true, &["run", "pi", "--task", "pi-flow", "--json", "--brief", b]);
     assert_ne!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("qmri/FlowQmap"));
+    // The local deny list is matched the same way; one that cannot be read refuses everything.
+    let deny = f.home.join("pi-deny");
+    let listed = f.dir.join("Private-Lab-2");
+    fs::create_dir(&listed).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&listed).status().unwrap().success());
+    fs::write(&deny, "# private work\n\nprivate-lab  # all of it\n").unwrap();
+    let out = pi(&listed, true, &["run", "pi", "--task", "pi-listed", "--json", "--brief", b]);
+    code(&out, 2);
+    let message = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(message.contains("pi refuses") && message.contains("pi-deny"), "{message}");
+    fs::remove_file(&deny).unwrap();
+    fs::create_dir(&deny).unwrap();
+    let out = pi(&f.repo, true, &["run", "pi", "--task", "pi-unread", "--json", "--brief", b]);
+    code(&out, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
+    assert!(!f.home.join("tasks/pi-listed").exists() && !f.home.join("tasks/pi-unread").exists());
+    fs::remove_dir(&deny).unwrap();
+    // A list that names other repositories leaves this one open for the runs below.
+    fs::write(&deny, "private-lab\n").unwrap();
     // Without the local relay config pi is unavailable.
     fs::rename(f.home.join("pi.json"), f.home.join("pi.json.off")).unwrap();
     let out = pi(&f.repo, true, &["run", "pi", "--task", "pi-noconf", "--json", "--brief", b]);
@@ -1624,7 +1644,19 @@ fn wait_progress_omits_zero_counts_and_keeps_nonzero_counts() {
     let f = Fixture::new();
     code(&f.run("progress", "Build it", "true"), 0);
     let mut status = f.read("progress", "status.json");
-    status["phase"] = "running".into();
+    status["phase"] = "working".into();
+    // A running task has no exit code, and its lock names a live baton process.
+    fs::remove_file(f.task("progress").join("exit.json")).unwrap();
+    let mut running = Command::new("sh")
+        .args(["-c", "read line # baton"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::write(
+        f.task("progress").join("active.lock"),
+        format!("{}\n", running.id()),
+    )
+    .unwrap();
     for (files, commands, tokens, tests, expected) in [
         (0, 0, 0, "", "codex · xhigh · "),
         (0, 4, 0, "0", "codex · xhigh · 4 cmds · "),
@@ -1658,6 +1690,8 @@ fn wait_progress_omits_zero_counts_and_keeps_nonzero_counts() {
         assert!(elapsed.trim().ends_with('s') && elapsed.contains('m'));
         assert!(!elapsed.contains('·'), "unexpected counts in {line}");
     }
+    drop(running.stdin.take());
+    running.wait().unwrap();
 }
 
 #[test]
@@ -1702,7 +1736,16 @@ fn quota_and_auth_failures_are_terminal_and_disable_routing() {
             "You have reached your usage limit. Try later.",
         ),
         ("codex", "FAKE_RATE_LIMIT", "rate limit reached"),
-        ("codex", "FAKE_AUTH", "authentication required"),
+        (
+            "codex",
+            "FAKE_AUTH",
+            "codex login expired or missing; run `codex logout`, then `codex login` (authentication required)",
+        ),
+        (
+            "codex",
+            "FAKE_LOGIN",
+            "codex login expired or missing; run `codex logout`, then `codex login` (Your access token could not be refreshed. Please log out and sign in again.)",
+        ),
         (
             "agy",
             "FAKE_QUOTA_LINE",
@@ -1879,6 +1922,14 @@ if grep -q FAKE_CLAUDE_LIMIT "$taskdir/prompt"; then
   echo '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"cc-sess-limit","result":"You'\''ve hit your limit · resets 5pm (UTC)"}'
   exit 1
 fi
+if grep -q FAKE_CLAUDE_OPUS "$taskdir/prompt"; then
+  echo '{"type":"result","subtype":"success","is_error":true,"session_id":"cc-sess-opus","result":"You'\''ve hit your Opus limit · resets Dec 27, 7pm (UTC)"}'
+  exit 1
+fi
+if grep -q FAKE_CLAUDE_FABLE "$taskdir/prompt"; then
+  echo '{"type":"result","subtype":"success","is_error":true,"session_id":"cc-sess-fable","result":"You'\''ve hit your Fable limit · resets Dec 27, 7pm (UTC)"}'
+  exit 1
+fi
 if grep -q FAKE_CLAUDE_READ "$taskdir/prompt" || grep -qx 'dontAsk' "$taskdir/argv"; then
   echo '{"type":"system","subtype":"init","session_id":"cc-sess-read","model":"opus"}'
   echo '{"type":"assistant","session_id":"cc-sess-read","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"README"}}],"usage":{"input_tokens":50,"cache_creation_input_tokens":10,"cache_read_input_tokens":100,"output_tokens":15}}}'
@@ -2044,6 +2095,38 @@ fn claude_worker_edit_read_fix_depth_and_quota() {
 }
 
 #[test]
+fn a_limit_on_one_claude_model_leaves_the_others_and_a_mark_stays_with_its_account() {
+    let f = Fixture::new();
+    let fake = write_fake_claude(&f.dir);
+    let run = |account: &str, task: &str, model: &str, goal: &str| {
+        let brief = f.brief(task, goal, "true");
+        f.command()
+            .env("BATON_CLAUDE", &fake)
+            .env("CLAUDE_CONFIG_DIR", f.dir.join(account))
+            .args(["run", "claude", "--task", task, "--mode", "read", "--model", model, "--json", "--brief"])
+            .arg(brief)
+            .output()
+            .unwrap()
+    };
+    // The Fable limit fails that run only.
+    let out = run("one", "fable", "fable", "FAKE_CLAUDE_FABLE");
+    code(&out, 4);
+    assert!(json(&out)["notes"].as_str().unwrap().contains("Fable limit"));
+    code(&run("one", "opus", "opus", "Read it"), 0);
+    // The account's own limit stops every model, on that account only.
+    code(&run("one", "limit", "opus", "FAKE_CLAUDE_LIMIT"), 4);
+    code(&run("one", "after", "fable", "Read it"), 4);
+    assert!(!f.dir.join("claude-trace-after").exists());
+    code(&run("two", "other", "opus", "Read it"), 0);
+    code(&run("two", "limit-two", "opus", "FAKE_CLAUDE_LIMIT"), 4);
+    code(&run("two", "after-two", "opus", "Read it"), 4);
+    // Routing always starts Opus, so its limit stops the account like a limit on every model.
+    code(&run("three", "limit-opus", "opus", "FAKE_CLAUDE_OPUS"), 4);
+    code(&run("three", "after-opus", "opus", "Read it"), 4);
+    assert!(!f.dir.join("claude-trace-after-opus").exists());
+}
+
+#[test]
 fn bidirectional_route_auto_and_review_across_callers() {
     let f = Fixture::new();
     let fake_claude = write_fake_claude(&f.dir);
@@ -2168,4 +2251,17 @@ fn bidirectional_route_auto_and_review_across_callers() {
         .unwrap();
     code(&rev_other, 0);
     assert_eq!(json(&rev_other)["agent"], "codex");
+}
+
+#[test]
+fn closed_stdout_does_not_panic() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stderr.is_empty());
 }

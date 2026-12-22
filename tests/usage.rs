@@ -882,3 +882,236 @@ fn statusline_hint_excludes_caller_and_subagent_recognizes_claude() {
         );
     }
 }
+
+const BRIEF: &str = "## Goal\nBuild it\n## Files\n- `src/**`\n## Forbidden\nNone\n## Acceptance\n```sh\ntrue\n```\n";
+
+/// Worker limits whose windows are still open, so a cached read stays valid.
+fn open_windows(f: &Fixture) {
+    for (file, dates) in [
+        ("agy.json", ["2026-10-26T12:50:34Z", "2026-10-26T14:01:20Z"]),
+        ("codex.json", ["1792432873", "1792957281"]),
+        ("copilot.json", ["2026-11-01", "2026-11-01"]),
+    ] {
+        let mut text = fs::read_to_string(f.dir.join(file)).unwrap();
+        for date in dates {
+            let open = match date.len() {
+                10 if date.contains('-') => "2099-01-01",
+                10 => "4070908800",
+                _ => "2099-01-01T00:00:00Z",
+            };
+            text = text.replace(date, open);
+        }
+        fs::write(f.dir.join(file), text).unwrap();
+    }
+    let account = json!({"seenAt": now(), "usage": {"fh": 36, "fh_reset": now() + 9000, "sd": 7, "sd_reset": now() + 90000, "fetched_at": now()}});
+    fs::write(f.dir.join("store/account.json"), account.to_string()).unwrap();
+    fs::write(f.dir.join("brief.md"), BRIEF).unwrap();
+}
+
+fn route(f: &Fixture, caller: &str) -> Value {
+    let brief = f.dir.join("brief.md");
+    let args = ["route", "--caller", caller, "--brief", brief.to_str().unwrap(), "--json"];
+    serde_json::from_slice(&f.call(&args).stdout).unwrap()
+}
+
+fn age(f: &Fixture, secs: u64) {
+    let path = f.dir.join("state/usage.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cache["fetched_at"] = json!(now() - secs);
+    fs::write(path, cache.to_string()).unwrap();
+}
+
+#[test]
+fn a_full_claude_account_does_not_block_another() {
+    let f = Fixture::new();
+    open_windows(&f);
+    let account = |name: &str, used: u64| {
+        let dir = f.dir.join(name);
+        fs::create_dir_all(dir.join("usage-accounts")).unwrap();
+        let usage = json!({"seenAt": now(), "usage": {"fh": used, "fh_reset": now() + 9000, "sd": 10, "sd_reset": now() + 90000, "fetched_at": now()}});
+        fs::write(dir.join("usage-accounts/a.json"), usage.to_string()).unwrap();
+        dir
+    };
+    let (full, free) = (account("full", 100), account("free", 3));
+    let call = |dir: &PathBuf, args: &[&str]| {
+        let mut c = f.command();
+        c.env_remove("BATON_CLAUDE_STORE").env("CLAUDE_CONFIG_DIR", dir);
+        let out = c.args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let brief = f.dir.join("brief.md");
+    let choice = |dir: &PathBuf| {
+        let args = ["route", "--caller", "agy", "--brief", brief.to_str().unwrap(), "--json"];
+        let routing: Value = serde_json::from_str(&call(dir, &args)).unwrap();
+        routing["choice"]["agent"].as_str().unwrap().to_string()
+    };
+    call(&full, &["usage", "--refresh"]);
+    assert_eq!(choice(&full), "codex");
+    assert!(call(&full, &["statusline", "line"]).contains("CC 5h 100%"));
+    // The other account: no borrowed numbers, and its own from the next read.
+    assert!(!call(&free, &["statusline", "line"]).contains("CC"));
+    assert_eq!(choice(&free), "claude");
+    assert!(call(&free, &["statusline", "line"]).contains("CC 5h 3%"));
+    assert_eq!(choice(&full), "codex");
+    // The switches read only the local Claude store, not the workers again.
+    let calls = fs::read_to_string(f.dir.join("state/calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+}
+
+#[test]
+fn a_failed_read_keeps_the_last_good_numbers_with_their_age() {
+    let f = Fixture::new();
+    open_windows(&f);
+    f.usage(true);
+    assert_eq!(route(&f, "claude")["choice"]["agent"], "agy");
+    f.script("agy", "exit 1");
+    age(&f, 1500);
+    let kept = source(&f.usage(false), "agy").clone();
+    assert!(kept["error"].is_null(), "{kept}");
+    assert_eq!(kept["stale"], true);
+    assert_eq!(kept["read_error"], "command failed");
+    assert!(now() - kept["fetched_at"].as_u64().unwrap() >= 1500);
+    assert_eq!(kept["windows"].as_array().unwrap().len(), 2);
+    assert_eq!(route(&f, "claude")["choice"]["agent"], "agy");
+    let table = String::from_utf8(f.call(&["usage"]).stdout).unwrap();
+    assert!(table.contains("[25 min old: command failed]"), "{table}");
+    // A second failure keeps the first age.
+    age(&f, 400);
+    let kept = source(&f.usage(false), "agy").clone();
+    assert!(now() - kept["fetched_at"].as_u64().unwrap() >= 1500, "{kept}");
+    // Numbers older than five hours say nothing.
+    let path = f.dir.join("state/usage.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for agent in cache["agents"].as_array_mut().unwrap() {
+        if agent["agent"] == "agy" {
+            agent["fetched_at"] = json!(now() - 5 * 3600);
+        }
+    }
+    fs::write(&path, cache.to_string()).unwrap();
+    assert_eq!(source(&f.usage(true), "agy")["error"], "command failed");
+    assert_ne!(route(&f, "claude")["choice"]["agent"], "agy");
+}
+
+#[test]
+fn routing_retries_a_failed_read_after_five_minutes() {
+    let f = Fixture::new();
+    open_windows(&f);
+    let working = fs::read_to_string(f.dir.join("bin/agy")).unwrap();
+    f.script("agy", "exit 1");
+    f.usage(true);
+    f.script("agy", working.strip_prefix("#!/bin/sh\n").unwrap());
+    assert_ne!(route(&f, "claude")["choice"]["agent"], "agy");
+    age(&f, 400);
+    assert_eq!(route(&f, "claude")["choice"]["agent"], "agy");
+}
+
+#[test]
+fn a_lost_codex_login_is_named_and_never_routed() {
+    let f = Fixture::new();
+    open_windows(&f);
+    // agy is out, so codex is next in line.
+    f.script("agy", "exit 1");
+    let limits = fs::read_to_string(f.dir.join("codex.json")).unwrap();
+    // Good numbers in an old rollout say nothing about the login.
+    let dir = f.dir.join("codex-home/sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("rollout-old.jsonl"), json!({"payload":{"rate_limits":{"limit_id":"codex","primary":{"used_percent":1,"window_minutes":300,"resets_at":now() + 3600}}}}).to_string()).unwrap();
+    let fix = "run `codex logout`, then `codex login`";
+    for message in [
+        "failed to fetch codex rate limits: Your access token could not be refreshed. Please log out and sign in again.",
+        "codex account authentication required to read rate limits",
+        "failed to fetch codex rate limits: GET failed: 401 Unauthorized",
+    ] {
+        fs::write(f.dir.join("codex.json"), json!({"id":2,"error":{"code":-32603,"message":message}}).to_string()).unwrap();
+        let codex = source(&f.usage(true), "codex").clone();
+        assert!(codex["error"].as_str().unwrap().contains(fix), "{codex}");
+        assert!(codex["windows"].is_null());
+        let routing = route(&f, "claude");
+        assert_ne!(routing["choice"]["agent"], "codex");
+        let skipped = routing["candidates"].as_array().unwrap().iter().find(|c| c["agent"] == "codex").unwrap()["skipped"].clone();
+        assert!(skipped.as_str().unwrap().contains(fix), "{skipped}");
+        assert!(String::from_utf8(f.call(&["doctor"]).stdout).unwrap().contains(fix));
+    }
+    // No answer from Codex does not bring it back: only a live read does.
+    let live = fs::read_to_string(f.dir.join("bin/codex")).unwrap();
+    f.script("codex", "exit 1");
+    assert!(source(&f.usage(true), "codex")["error"].as_str().unwrap().contains(fix));
+    f.script("codex", live.strip_prefix("#!/bin/sh\n").unwrap());
+    fs::write(f.dir.join("codex.json"), limits).unwrap();
+    // A failed run's mark goes the same way, without --refresh.
+    let path = f.dir.join("state/usage.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for agent in cache["agents"].as_array_mut().unwrap() {
+        if agent["agent"] == "codex" {
+            agent["exhausted"] = json!(true);
+        }
+    }
+    fs::write(&path, cache.to_string()).unwrap();
+    age(&f, 400);
+    assert_eq!(route(&f, "claude")["choice"]["agent"], "codex");
+}
+
+#[test]
+fn a_codex_api_key_is_not_a_lost_login() {
+    let f = Fixture::new();
+    open_windows(&f);
+    let answer = |message: &str| {
+        let answer = json!({"id":2,"error":{"code":-32600,"message":message}});
+        fs::write(f.dir.join("codex.json"), answer.to_string()).unwrap();
+        source(&f.usage(true), "codex").clone()
+    };
+    let lost = answer("codex account authentication required to read rate limits");
+    assert!(lost["error"].as_str().unwrap().contains("codex logout"), "{lost}");
+    // The answer of codex 0.171 after `codex login` with a key: it works, but has no limits to read.
+    let key = answer("chatgpt authentication required to read rate limits");
+    assert!(key["error"].is_null(), "{key}");
+    assert_eq!(key["plan_type"], "api key");
+    assert!(!String::from_utf8(f.call(&["doctor"]).stdout).unwrap().contains("codex logout"));
+}
+
+#[test]
+fn a_codex_limit_ends_when_the_login_changes_between_chatgpt_and_an_api_key() {
+    let f = Fixture::new();
+    open_windows(&f);
+    let chatgpt = fs::read_to_string(f.dir.join("codex.json")).unwrap();
+    let key = json!({"id":2,"error":{"code":-32600,"message":"chatgpt authentication required to read rate limits"}}).to_string();
+    let cache = f.dir.join("state/usage.json");
+    // The mark that a run leaves when it reaches a limit.
+    let mark = || {
+        let mut v: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        for agent in v["agents"].as_array_mut().unwrap() {
+            if agent["agent"] == "codex" {
+                agent["exhausted"] = json!(true);
+                agent["error"] = json!("You've hit your usage limit.");
+            }
+        }
+        fs::write(&cache, v.to_string()).unwrap();
+    };
+    let next_read = |answer: &str| {
+        fs::write(f.dir.join("codex.json"), answer).unwrap();
+        age(&f, 400);
+        source(&f.usage(false), "codex").clone()
+    };
+    for (old, new) in [(&chatgpt, &key), (&key, &chatgpt)] {
+        fs::write(f.dir.join("codex.json"), old).unwrap();
+        f.usage(true);
+        mark();
+        assert_eq!(next_read(old)["exhausted"], true);
+        let codex = next_read(new);
+        assert!(codex["error"].is_null(), "{codex}");
+        assert_ne!(codex["exhausted"], true);
+    }
+}
+
+#[test]
+fn a_codex_that_does_not_start_is_reported_as_missing() {
+    let f = Fixture::new();
+    // Good numbers in an old rollout do not make it run.
+    let dir = f.dir.join("codex-home/sessions/2026/12/01");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("rollout-old.jsonl"), json!({"payload":{"rate_limits":{"limit_id":"codex","primary":{"used_percent":1,"window_minutes":300,"resets_at":now() + 3600}}}}).to_string()).unwrap();
+    fs::remove_file(f.dir.join("bin/codex")).unwrap();
+    let codex = source(&f.usage(true), "codex").clone();
+    assert_eq!(codex["error"], "codex is not installed or cannot be started");
+}

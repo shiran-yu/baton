@@ -1,5 +1,5 @@
 use crate::{Error, Res};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 pub struct Brief {
     pub text: String,
@@ -180,6 +180,32 @@ fn strip_markdown(text: &str) -> String {
     plain.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// True when a `## Files` line looks like two paths, or a path with a remark. A single path with a
+/// space ("docs/My File.md") has no extension before the space, or has one at the end.
+pub fn misread(line: &str) -> bool {
+    let separator = |c: char| c.is_whitespace() || c == ',';
+    let names_files = |part: &str| {
+        let part = part.trim_matches('`');
+        let extension = Path::new(part).extension().and_then(|e| e.to_str());
+        part.contains('*')
+            || part.ends_with('/')
+            || extension.is_some_and(|e| {
+                e.starts_with(|c: char| c.is_ascii_lowercase())
+                    && e.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+    };
+    let Some(end) = line.find(separator) else {
+        return false;
+    };
+    let last = line.rsplit(separator).next().unwrap_or("");
+    names_files(&line[..end])
+        && (line[end..].starts_with(',')
+            || line.contains('`')
+            || !names_files(last)
+            || last.contains('/'))
+}
+
 // '*' and '?' never cross a directory; '**/' also matches zero directories.
 pub fn glob(pattern: &str, path: &str) -> bool {
     let p: Vec<char> = pattern
@@ -239,6 +265,32 @@ mod tests {
         assert!(!glob("**/foo", "xxfoo"));
         assert!(glob("**/foo", "a/b/foo"));
         assert!(glob("?.rs", "é.rs"));
+    }
+    #[test]
+    fn misread_files_lines() {
+        for line in [
+            "a.sh, b.sh",
+            "a.sh,b.sh",
+            "src/a.rs`, `src/b.rs",
+            "x.md (new)",
+            "x.md` (new)",
+            "src/** and the tests",
+            "src/ (all of it)",
+            "src/a.rs src/b.rs",
+        ] {
+            assert!(misread(line), "{line}");
+        }
+        for line in [
+            "src/**",
+            "docs/My File.md",
+            "Smith, 2020.md",
+            "docs/v1.2 notes.md",
+            "docs/plan.v2 final.md",
+            "src/{a,b}.rs",
+            "LICENSE copy",
+        ] {
+            assert!(!misread(line), "{line}");
+        }
     }
     #[test]
     fn headings_and_first_fence() {

@@ -16,7 +16,8 @@ reads a few hundred tokens per delegated task, never a worker's transcript.
 4. If verification fails, baton itself sends the failing acceptance output back to the same worker
    (Codex resumes its thread; agy gets the next turn on its open stream session, where the prompt
    cache is warm) and verifies again, up to `--auto-fix` rounds (default 1). The lead only ever
-   sees the final state.
+   sees the final state. A `--no-worktree` run with out-of-scope files gets no such round: they can
+   be the user's own uncommitted work.
 5. `baton run` prints one result object (§4) and appends a ledger line (§9).
 6. Optionally a second worker reviews read-only (`baton review`), returning findings in the same
    contract.
@@ -31,17 +32,24 @@ baton run <pi|codex|agy|claude|copilot|acp|auto> --brief FILE [--caller claude|a
           [--acp] [--acp-cmd CMD] [--task ID] [--base REF] [--timeout SECS]
           [--no-worktree] [--json] [--auto-fix N] [--detach]
 baton wait <task> [--max SECS]         block until the task ends or SECS pass; prints the result
-                                       line, or one progress line and exit 7 while it still runs
+                                       line, or one progress line and exit 7 while it still runs;
+                                       exit 1 when the run was killed
 baton fix <task> --notes FILE          send the fix list back to the same worker (Codex/pi resume
                                        their session; ACP attempts session/load; non-ACP agy/claude
                                        start fresh with notes + diff)
-baton review <task> [--by <codex|agy|claude>] [--caller ...]  read-only review (auto-picks a different host)
+baton review <task> [--by <codex|agy|claude>] [--caller ...]  read-only review (auto-picks a host
+                                       other than the worker, and other than the caller unless Codex
+                                       cannot run)
 baton accept <task> [--squash] [--rebase-verify]
                                        merge the task branch into the base branch, remove the worktree
+                                       (kept when it holds unmerged files other than build output);
+                                       a conflict is undone in the base checkout, exit 3; exit 2 when
+                                       the merge would delete an untracked file or folder there
                                        (--rebase-verify acquires a per-repo merge lock, rebases onto
                                        base, re-runs acceptance, and rolls back with exit 3 on failure)
 baton drop <task>                      teardown worktree env, remove the worktree and branch
-baton gc [--dry-run] [--json]          crash self-healing (mark dead running tasks interrupted),
+baton gc [--dry-run] [--json]          crash self-healing (mark dead running tasks interrupted,
+                                       unlock tasks whose accept, drop, fix or review was killed),
                                        reclaim closed/orphan worktrees & stale port locks, git prune
 baton show <task> [--diff|--log|--brief]
 baton ps [--json]                      running and recent tasks
@@ -60,8 +68,8 @@ baton setup                            fresh machine: install codex and agy, log
                                        register marketplaces, sync, self-test
 ```
 
-Exit codes: 0 done, 2 usage error, 3 worker claimed success but verification failed,
-4 auth or quota problem, 5 timeout, 6 needs a decision (see `questions`), 7 still running (`wait`).
+Exit codes: 0 done, 2 usage error, 3 worker claimed success but verification failed (or `accept`
+met a conflict), 4 auth or quota problem, 5 timeout, 6 needs a decision (see `questions`), 7 still running (`wait`).
 
 ## 3. Brief
 
@@ -70,7 +78,7 @@ Markdown with these level-2 headings, in any order. `baton run` refuses a brief 
 | Heading | Content |
 |---|---|
 | `## Goal` | what done means, in a few sentences |
-| `## Files` | paths or globs the worker may change; `none` for a read-only task |
+| `## Files` | paths or globs the worker may change, one per line without remarks; `none` for a read-only task |
 | `## Forbidden` | things it must not do |
 | `## Acceptance` | shell commands, one per line in a code block; all must exit 0 |
 | `## Context` (optional) | pointers the worker needs; paths, not pasted file contents |
@@ -283,6 +291,21 @@ Codex rollout fallback carries `stale: true`. Fetches run in parallel; one sourc
 not hide the others. Claude account files contribute quota fields only. `--refresh` bypasses
 the cache. Statusline handlers only read this cache and never start quota commands.
 
+- A failed agy, Claude or Copilot read keeps the last good numbers for up to 5 hours, with `stale`,
+  `fetched_at` (when they were read) and `read_error`; `baton usage` prints their age. Routing
+  retries a failed read after 5 minutes.
+- The Claude entry carries `store`, its account folder. Under another `CLAUDE_CONFIG_DIR` the entry
+  and its exhausted mark are ignored and that account's numbers are read. The cache holds one
+  Claude entry: reading another account replaces it, with its mark.
+- A limit message that names one Claude model ("your Fable limit") fails that run and sets no mark,
+  except for Opus, the model that routing starts.
+- A lost Codex login (in a run or in the quota read) keeps Codex out of automatic routing and of the
+  default reviewer until a live quota read works again. `baton usage`, `doctor` and `route` print
+  the fix: `codex logout`, then `codex login`. `baton run codex` still starts it. A Codex that
+  cannot be started (not installed) is kept out in the same way.
+- A Codex that uses an API key (`plan_type` `api key`) has no limits to read: `run auto` skips it,
+  `baton run codex` and the default reviewer use it.
+
 Phases: `starting`, `working`, `verifying`, `done`, `failed`. Human-readable lines go to
 `log.txt` and to stdout, so a background Bash task or `claude attach` shows them live.
 
@@ -359,22 +382,23 @@ aggregates it.
 ## 11. State
 
 `BATON_HOME` defaults to `~/.local/share/baton`: `tasks/<id>/` (brief.md, status.json, log.txt,
-events.jsonl, result.json, worktree_env.json, active.lock storing the live PID), `wt/<id>/`
-worktrees, `ports/<port>.lock` collision-free port reservations, `merge-locks/<hash>.lock`
-per-repository merge locks, `usage.json`, `ledger.jsonl`.
+events.jsonl, result.json, worktree_env.json, active.lock storing the live PID and the host and PID
+namespace in which it is valid), `wt/<id>/` worktrees, `ports/<port>.lock` collision-free port
+reservations, `merge-locks/<hash>.lock` per-repository merge locks, `usage.json`, `ledger.jsonl`.
 
 ## Worktree environments, ACP driver, rebase-verify & GC (0.2.7)
 
 - **Worktree environment hot-mount & port isolation (`src/worktree_env.rs`)**: Immediately after
   `git worktree add`, baton loads `<repo>/.baton/worktree.json` or `.baton/worktree.toml` (zero-dep
-  parser; default zero-config symlinks gitignored `.venv` and `node_modules` and exports
+  parser; default zero-config symlinks gitignored `.venv` and `node_modules`, except a `.venv` with
+  an editable install of the repository; `share_cargo_target = true` exports
   `CARGO_TARGET_DIR=<repo>/target` when `Cargo.toml` + `target/` exist). It allocates a
   collision-free port in `[port_base..49999]` (`BATON_PORT`, `BATON_URL`, backed by atomic
   `$BATON_HOME/ports/<port>.lock` + `TcpListener` probe), copies `copy_files`, runs `setup` hooks
   in the worktree, and persists `worktree_env.json`. Verification excludes injected paths from
   `out_of_scope` and passes prepared env vars to acceptance commands; injected symlinks are
-  stripped right before `git commit` (restored on `baton fix` / `--rebase-verify`) and `teardown`
-  hooks + port release run before `git worktree remove`.
+  stripped right before `git commit`, `accept` and `review` (restored on `baton fix` /
+  `--rebase-verify`) and `teardown` hooks + port release run before `git worktree remove`.
 - **Native ACP JSON-RPC 2.0 stdio driver (`src/acp.rs`)**: `baton run agy --acp`, `baton run acp`,
   or `--acp-cmd <CMD>` (or `BATON_ACP_CMD`) drives any ACP-compatible stdio agent (`initialize` →
   `session/load` or `session/new` → `session/set_model` → `session/set_mode` → `session/prompt`,
@@ -382,16 +406,22 @@ per-repository merge locks, `usage.json`, `ledger.jsonl`.
   hooks). One long-lived child process serves `--auto-fix` rounds with a warm prompt cache, and
   `baton fix` attempts `session/load` warm resume via `meta.thread_id`.
 - **Parallel merge queue (`baton accept --rebase-verify`, `src/gc.rs`)**: `baton accept` acquires
-  an advisory per-repository `RepoMergeLock` (auto-reclaiming dead-PID locks). With
+  an advisory per-repository `RepoMergeLock` (a system file lock, released when baton dies). With
   `--rebase-verify`, baton rebases the task branch onto the latest `base_branch` (aborting cleanly
   with exit 3 on conflict), restores injected symlinks, re-runs `verify::run` against the rebased
   tree, strips symlinks, and rolls back (`git reset --hard`) with exit 3 if verification fails.
+  Commits that were amended or reset away on the base branch, as its reflog shows, are not replayed.
 - **Crash self-healing & worktree GC (`baton gc [--dry-run] [--json]`, `src/gc.rs`)**: Detects
   tasks stuck in `starting|working|verifying` without `exit.json` whose PID in `active.lock` (or
-  legacy process scan) is dead, marks them `interrupted`, removes stale `active.lock`, and writes
-  recovery `result.json` + `exit.json`. Reclaims closed and orphaned worktrees under `$BATON_HOME/wt`
-  and `$BATON_AGY_WT_DIR` (preserving open/interrupted worktrees), sweeps stale port locks, and
-  runs `git worktree prune` on known repositories.
+  legacy process scan) is dead or now belongs to another program, marks them `interrupted`, removes
+  stale `active.lock`, and writes recovery `result.json` + `exit.json`. A PID from another host or
+  PID namespace (the Codex sandbox) cannot be looked up: such a task counts as dead, here and in
+  `baton wait`, after 5 minutes without a write to `status.json` or `active.lock`; a finished task,
+  which a review may hold, after 5 minutes plus the task's timeout. Also removes the
+  dead lock that a killed `accept`, `drop`, `fix` or `review` left on a finished task. Reclaims
+  closed and orphaned worktrees under `$BATON_HOME/wt` and `$BATON_AGY_WT_DIR` (preserving
+  open/interrupted worktrees), sweeps stale port locks, and runs `git worktree prune` on known
+  repositories.
 
 ## Copilot read worker
 
@@ -428,8 +458,10 @@ request rather than an estimated token count. `baton doctor` includes installati
 
 `baton run pi` drives the pi coding agent (`pi --mode json`) on `step-5`, paid from a research
 credit grant served through a third-party relay. Because the relay sees everything the model reads,
-pi runs only on repositories under `~/code/comps/` (`pi::guard`, checked at `run` and again on every
-turn; `BATON_PI_ANYWHERE=1` lifts this for tests only) and never on a path naming qmri or FlowQmap.
+pi runs in any repository except one whose path names qmri or FlowQmap or contains a fragment listed
+in `<baton home>/pi-deny` (`pi::guard`, checked at `run` and again on every turn). That file holds one
+lower-case path fragment per line, `#` starts a comment, and pi refuses everything while the file
+exists but cannot be read. The guard checks the repository only: pi can still read the rest of $HOME.
 Every deployment-specific name lives outside the repository in `<baton home>/pi.json`
 (`~/.local/share/baton/pi.json`, `pi::Config`): `provider` (the entry in `~/.pi/agent/models.json`),
 `model` (e.g. `relay/step-5`), `secret` (the keyfob secret), `cost_cache` (a JSON file with total,
@@ -440,5 +472,5 @@ unavailable: `baton run pi` refuses and usage leaves it out. The key reaches pi 
 in edit mode, and the task folder (pi's config copy with only the configured provider, its sessions,
 TMPDIR) and `~/.npm` writable. The prompt goes through stdin; the session id is the task id, so
 `baton fix` resumes it. Below ¥5 or past expiry pi is unavailable. 402/429/balance/quota
-errors mark it exhausted. In a competition repo routing puts pi first in both modes at every
+errors mark it exhausted. Where the guard allows it, routing puts pi first in both modes at every
 difficulty (only risky briefs stay with the lead).

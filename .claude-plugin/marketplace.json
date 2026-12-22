@@ -14,7 +14,7 @@
     },
     {
       "name": "codex",
-      "description": "OpenAI's official Codex plugin for Claude Code (/codex:review, /codex:adversarial-review, /codex:rescue); baton depends on it",
+      "description": "OpenAI's official Codex plugin for Claude Code (/codex:review, /codex:adversarial-review, /codex:rescue); optional, baton does not need it",
       "source": {
         "source": "git-subdir",
         "url": "https://github.com/openai/codex-plugin-cc.git",

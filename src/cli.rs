@@ -549,7 +549,7 @@ pub fn parse(args: impl Iterator<Item = String>) -> Res<Cli> {
                 "accept" => {
                     let mut squash = false;
                     let mut rebase_verify = false;
-                    while let Some(flag) = args.next() {
+                    for flag in args.by_ref() {
                         match flag.as_str() {
                             "--squash" => squash = true,
                             "--rebase-verify" => rebase_verify = true,

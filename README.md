@@ -70,7 +70,7 @@ flowchart LR
 
 ```sh
 claude plugin marketplace add shiran-yu/baton
-claude plugin install baton@baton            # also installs OpenAI's codex plugin
+claude plugin install baton@baton
 ```
 
 Then ask Claude Code to "set up baton" (the `setup` skill), or run `baton setup` yourself. It
@@ -112,22 +112,22 @@ implemented by Codex in its own worktree, verified by baton and reviewed before 
 | Automatic sync: each session start (`doctor --quick`) runs `baton sync` in the background when Claude Code's plugin list changed (log `$BATON_HOME/sync.log`; `BATON_NO_AUTO_SYNC=1` turns it off) | done |
 | `baton sync --to opencode` (a default host where opencode is installed): skills staged as for agy into `$BATON_HOME/opencode-plugins/`, linked into `~/.config/opencode/skills/`, then `opencode reload`; hooks, agents and MCP servers are not converted, so trading plugins stay out | done |
 | opencode worker: DeepSeek v4.1 Flash (free) at `max`; retired 2026-12-10 (`OPENCODE_ROUTED = false`: not routed, read, shown or synced by default; `baton run opencode` refuses) | retired |
-| pi worker (0.1.19): the pi coding agent on `step-5` (a research credit grant via a relay) at `max` thinking (its top reasoning_effort); provider, model, keyfob secret and balance files come from the local `~/.local/share/baton/pi.json` (pi unavailable without it); key only through `keyfob run <secret>`, in a user+mount namespace ($HOME read-only); fix rounds resume its session. Competition repos under `~/code/comps/` only (qmri/FlowQmap always refused); routed first there in edit and read mode while the grant has ≥ ¥5 and is unexpired (`PI_ROUTED`) | done |
+| pi worker (0.1.19): the pi coding agent on `step-5` (a research credit grant via a relay) at `max` thinking (its top reasoning_effort); provider, model, keyfob secret and balance files come from the local `~/.local/share/baton/pi.json` (pi unavailable without it); key only through `keyfob run <secret>`, in a user+mount namespace ($HOME read-only); fix rounds resume its session. Any repository except qmri/FlowQmap and paths matching a line of `~/.local/share/baton/pi-deny` (one lower-case path fragment per line, `#` comments); routed first there in edit and read mode while the grant has ≥ ¥5 and is unexpired (`PI_ROUTED`) | done |
 | agy chain Carbon (`gemini-4-carbon` at `high`), Neon, Hydrogen (Google AI Pro, agy 1.5.21: Argon and Flash are Enterprise-only and left the chain) | done; replaced 2026-12-05 |
 | agy chain per task type (0.1.16): code writing on Claude Opus 5.5, review and research on Carbon, docs/mechanical/test on Hydrogen low; a tier whose buckets are under 25 % yields to the other group (Gemini vs 3p) | done; replaced 2026-12-12 |
 | agy chain (0.1.20): every task runs Gemini 4 Neon at `xhigh` until Gemini quota is spent, then Claude Opus 5.5 at its highest listed effort (`BALANCE = 0.0`) | done |
-| Bidirectional CLI-to-CLI delegation & `claude` worker (0.2.0): `baton run claude` (`claude -p --output-format stream-json --verbose --no-session-persistence`, `opus` at `xhigh`, edit worktree vs strictly read-only tools, `BATON_DEPTH < 2` anti-recursion guard, pre-flight Claude 5h/7d quota gate), `baton review [--by claude]` (auto-picks a reviewer on a different host), host-aware self-excluding `route`/`auto`/`statusline hint` (`--caller claude\|agy\|codex\|pi\|none`), and `agents/claude.md` relay | done |
-| Worktree env hot-mount & port isolation, native ACP driver, rebase-verify merge queue & GC (0.2.7): `.baton/worktree.toml`/`.json` symlinks/copy/setup/teardown + shared `CARGO_TARGET_DIR` + `$BATON_PORT`/`$BATON_URL` lock allocator; `baton run acp` / `--acp` / `--acp-cmd` JSON-RPC 2.0 stdio driver with `session/load` warm resume; `baton accept --rebase-verify` with per-repo merge lock & rollback; `baton gc [--dry-run] [--json]` crash self-healing & orphan worktree/port reclamation | done |
-| `baton setup` and release binaries for macOS and Linux (x86_64, arm64) | done; first tagged release pending |
+| Bidirectional CLI-to-CLI delegation & `claude` worker (0.2.0): `baton run claude` (`claude -p --output-format stream-json --verbose --no-session-persistence`, `opus` at `xhigh`, edit worktree vs strictly read-only tools, `BATON_DEPTH < 2` anti-recursion guard, pre-flight Claude 5h/7d quota gate), `baton review [--by claude]` (auto-picks a reviewer other than the worker, and other than the caller unless Codex cannot run), host-aware self-excluding `route`/`auto`/`statusline hint` (`--caller claude\|agy\|codex\|pi\|none`), and `agents/claude.md` relay | done |
+| Worktree env hot-mount & port isolation, native ACP driver, rebase-verify merge queue & GC (0.2.7): `.baton/worktree.toml`/`.json` symlinks/copy/setup/teardown + optional shared `CARGO_TARGET_DIR` (off by default) + `$BATON_PORT`/`$BATON_URL` lock allocator; `baton run acp` / `--acp` / `--acp-cmd` JSON-RPC 2.0 stdio driver with `session/load` warm resume; `baton accept --rebase-verify` with per-repo merge lock & rollback; `baton gc [--dry-run] [--json]` crash self-healing & orphan worktree/port reclamation | done |
+| `baton setup` and release binaries for macOS and Linux (x86_64, arm64) | done |
 | Live token counts and quota for Codex while it works; quota and auth failures stop routing to that agent | done |
 
 Design: [DESIGN.md](DESIGN.md).
 
 ## Licence
 
-CC BY-NC-SA 4.0. OpenAI's codex plugin, installed as a dependency, is Apache-2.0. Codex, Claude
-Code and Antigravity are products of their respective companies; baton is an independent tool
-and is not affiliated with any of them.
+CC BY-NC-SA 4.0. OpenAI's codex plugin, an optional entry in this marketplace that baton does not
+need, is Apache-2.0. Codex, Claude Code and Antigravity are products of their respective
+companies; baton is an independent tool and is not affiliated with any of them.
 
 GitHub Copilot CLI is also available for bounded read-only checks:
 
